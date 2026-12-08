@@ -67,6 +67,8 @@ import app.concat.editor.api.PackageInfo
 import app.concat.editor.api.ParamInfo
 import app.concat.editor.concat
 import app.concat.editor.ui.Palette
+import app.concat.editor.ui.components.ValueSlider
+import app.concat.editor.ui.components.waveRail
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -136,7 +138,7 @@ fun CatalogueSheet(shelf: Shelf, catalogue: CatalogueViewModel, editor: EditorVi
     var category by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) { catalogue.load() }
 
-    val offered = state.packages.filter { it.kind in kinds }
+    val offered = state.packages.filter { it.kind in kinds && it.id!=WAVE_ID }
     val shown = offered.filter { pkg ->
         (category == null || pkg.category == category) &&
             (query.isBlank() || listOf(pkg.name, pkg.category, pkg.description).any { it.contains(query.trim(), ignoreCase = true) })
@@ -249,12 +251,13 @@ private fun LinkCard(clip: Clip, field: String, index: Int, link: AppliedEffect,
         mutableStateMapOf<String, Double>().apply { putAll(link.params) }
     }
     var enabled by remember(clip.id, field, index, link.id) { mutableStateOf(link.enabled) }
-    fun send() {
+    LaunchedEffect(link.raw.toString()) { values.clear();values.putAll(link.params);enabled=link.enabled }
+    fun send(commit:Boolean) {
         val out = JSONObject(link.raw.toString())
         val params = JSONObject()
         values.forEach { (key, value) -> params.put(key, value) }
         out.put("params", params).put("enabled", enabled)
-        editor.setLink(clip.id, field, index, out)
+        editor.setLink(clip.id, field, index, out,commit)
     }
     // A transition's package and knobs are the clip itself: it is changed by
     // picking another, not adjusted here.
@@ -268,7 +271,7 @@ private fun LinkCard(clip: Clip, field: String, index: Int, link: AppliedEffect,
             if (adjustable) {
                 Switch(checked = enabled, onCheckedChange = {
                     enabled = it
-                    send()
+                    send(true)
                 })
             }
             if (removable) TextButton(onClick = { editor.removeLink(clip.id, field, index) }) { Text(stringResource(R.string.common_remove)) }
@@ -276,48 +279,36 @@ private fun LinkCard(clip: Clip, field: String, index: Int, link: AppliedEffect,
         val params = pkg?.params?.filter { it.sliderable && adjustable }.orEmpty()
         if (params.isEmpty()) SectionLabel(pkg?.description?.ifBlank { null } ?: stringResource(R.string.phoneCatalogue_nothingToAdjust))
         for (param in params) {
-            ParamControl(param, values[param.key] ?: param.default) {
-                values[param.key] = it
-                send()
-            }
+            ParamControl(param,values[param.key]?:param.default,pkg?.id==WAVE_ID,
+                onChange={values[param.key]=it;send(false)},onDone={send(true)})
         }
     }
 }
 
 /** One knob: a slider for a number, a switch for a flag, chips for a choice. */
 @Composable
-private fun ParamControl(param: ParamInfo, value: Double, onChange: (Double) -> Unit) {
+private fun ParamControl(param: ParamInfo, value: Double, wave:Boolean, onChange: (Double) -> Unit,onDone:()->Unit) {
     when (param.type) {
         "bool" -> Row(verticalAlignment = Alignment.CenterVertically) {
             Text(param.label, color = Palette.text, fontSize = 13.sp, modifier = Modifier.weight(1f))
-            Switch(checked = value != 0.0, onCheckedChange = { onChange(if (it) 1.0 else 0.0) })
+            Switch(checked = value != 0.0, onCheckedChange = { onChange(if (it) 1.0 else 0.0);onDone() })
         }
         "enum" -> Column {
             SectionLabel(param.label)
             val options = param.values.indices.toList()
             val current = param.values.indexOfFirst { it == value }.coerceAtLeast(0)
-            ChoiceChips(options, current, { param.labels.getOrNull(it) ?: param.values[it].toString() }) { onChange(param.values[it]) }
+            ChoiceChips(options, current, { param.labels.getOrNull(it) ?: param.values[it].toString() }) { onChange(param.values[it]);onDone() }
         }
-        else -> Column {
-            val low = param.min.toFloat()
-            val high = param.max.toFloat().coerceAtLeast(low + 1e-3f)
-            val step = if (param.type == "int") param.step.coerceAtLeast(1.0) else param.step
-            val steps = if (step > 0) (((high - low) / step).roundToInt() - 1).coerceIn(0, 200) else 0
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(param.label, color = Palette.text, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                val shown = if (param.type == "int" || step >= 1) "%.0f".format(value) else "%.2f".format(value)
-                Text("$shown${param.unit}", color = Palette.accent, fontSize = 12.sp)
-            }
-            Slider(
-                value = value.toFloat().coerceIn(low, high),
-                onValueChange = { raw ->
-                    var next = raw.toDouble()
-                    if (step > 0) next = param.min + ((next - param.min) / step).roundToInt() * step
-                    onChange(next.coerceIn(param.min, param.max))
-                },
-                valueRange = low..high,
-                steps = steps,
-            )
+        else -> {
+            val low=param.min.toFloat()
+            val high=param.max.toFloat().coerceAtLeast(low+1e-3f)
+            val step=if(param.type=="int")param.step.coerceAtLeast(1.0) else param.step
+            val rail=if(wave)waveRail(param.key)else null
+            ValueSlider(param.label,value.toFloat(),rail?.range?:low..high,
+                {if(param.type=="int"||step>=1)"%.0f%s".format(it,param.unit)else "%.2f%s".format(it,param.unit)},
+                onChange={onChange(it.toDouble())},rail=rail,numericRange=low..high,
+                dragSnap={raw->if(step>0)(param.min+((raw.toDouble()-param.min)/step).roundToInt()*step).coerceIn(param.min,param.max).toFloat()else raw},onDone=onDone)
+
         }
     }
 }

@@ -46,6 +46,7 @@ pub mod consolidation;
 mod look;
 mod place;
 mod project;
+mod ripple_group;
 mod speed;
 
 use std::collections::BTreeMap;
@@ -178,6 +179,8 @@ pub enum LaneFlag {
     Visible,
     /// Whether its sound is silent.
     Muted,
+    /// Whether edits to its contents are prevented.
+    Locked,
 }
 
 /// The two ways a picture is sized to the frame: `Framing`.
@@ -660,6 +663,15 @@ pub enum Command {
         /// The cut, on the timeline.
         at: Tick,
     },
+    /// Split a title at a timeline position and a Unicode character boundary.
+    SplitTextClip {
+        /// The title.
+        item: ItemId,
+        /// The cut on the timeline.
+        at: Tick,
+        /// Unicode scalar index separating the two texts.
+        character: u32,
+    },
     /// `duplicateClips`: each clip copied whole and laid after its own
     /// end, or in the first gap from there, the latest first. A copy has
     /// no transition in and no tie. Answers with the earliest's copy.
@@ -848,6 +860,21 @@ pub enum Command {
         value: bool,
     },
 
+    /// Rename a lane.
+    RenameTrack { lane: LaneId, name: String },
+    SetRippleMode { sequence: SequenceId, on: bool },
+    SetRippleGroup { lane: LaneId, name: String },
+    RenameRippleGroup { sequence: SequenceId, from: String, to: String },
+    GroupRippleDelete { item: ItemId },
+    GroupRippleMove { item:ItemId, lane:LaneId, start:Tick },
+    GroupRippleSpeed { item:ItemId, speed:Speed },
+    GroupRippleTrim { item: ItemId, edge: Edge, delta: TickDur },
+    GroupRippleInsert { media: MediaId, lane: LaneId, start: Tick },
+    /// Move a lane to its new bottom-first index.
+    ReorderTrack { lane: LaneId, index: usize },
+    /// Copy a lane and its contents at their original times.
+    DuplicateTrack { lane: LaneId },
+
     // ----- Timelines -----
     /// `addTimeline`: a sequence of four lanes, "Timeline N" after the
     /// highest in use, in the frame of the one showing, shown in a tab
@@ -963,7 +990,7 @@ impl Command {
             Command::AddCutoutStroke { .. } => "Brush cutout",
             Command::MoveClips { .. } | Command::MoveClipsToNewTrack { .. } => "Move clips",
             Command::TrimClip { .. } => "Trim clip",
-            Command::SplitClips { .. } => "Split clip",
+            Command::SplitClips { .. } | Command::SplitTextClip { .. } => "Split clip",
             Command::DuplicateClips { .. } => "Duplicate",
             Command::ReplaceClipMedia { .. } => "Replace file",
             Command::SetClipEnhanced { .. } => "Enhance",
@@ -997,6 +1024,17 @@ impl Command {
                 flag: LaneFlag::Muted,
                 ..
             } => "Mute lane",
+            Command::SetTrackFlag { flag: LaneFlag::Locked, .. } => "Lock lane",
+            Command::RenameTrack { .. } => "Rename lane",
+            Command::SetRippleMode { .. } => "Ripple mode",
+            Command::SetRippleGroup { .. } | Command::RenameRippleGroup { .. } => "Ripple group",
+            Command::GroupRippleDelete { .. } => "Ripple delete",
+            Command::GroupRippleMove { .. } => "Ripple move",
+            Command::GroupRippleSpeed { .. } => "Ripple speed",
+            Command::GroupRippleTrim { .. } => "Ripple trim",
+            Command::GroupRippleInsert { .. } => "Ripple insert",
+            Command::ReorderTrack { .. } => "Reorder lane",
+            Command::DuplicateTrack { .. } => "Duplicate lane",
             Command::AddTimeline => "New timeline",
             Command::RemoveTimeline { .. } => "Delete timeline",
             Command::SetTimelineVideo { .. } => "Timeline format",
@@ -1109,6 +1147,18 @@ pub fn run(
 ) -> Result<Outcome, CommandError> {
     let mut draft = document.begin(command.label(), origin);
     let mut applied = apply(&mut draft, command)?;
+    // Enforce track locks at the transaction boundary, including MCP and batches.
+    for (lane_id, lane) in document.lanes.iter().filter(|(_, l)| l.locked) {
+        let Some(after) = draft.lanes.get(lane_id) else { return refuse("Track is locked"); };
+        let mut unlocked = (**after).clone();
+        unlocked.locked = true;
+        if &unlocked != lane.as_ref() { return refuse("Unlock the track before changing it"); }
+        let before_items: Vec<_> = document.items.index().on_lane(lane_id).map(|(id,_,_)| id).collect();
+        let after_items: Vec<_> = draft.items.index().on_lane(lane_id).map(|(id,_,_)| id).collect();
+        if before_items != after_items || before_items.iter().any(|id| document.items.get(*id) != draft.items.get(*id)) {
+            return refuse("Track is locked");
+        }
+    }
     if draft.changes().is_empty() {
         applied.minted.clear();
         return Ok(Outcome {
@@ -1328,6 +1378,7 @@ impl Ed<'_> {
                 ripple,
             } => self.trim(*item, *edge, *delta, *ripple),
             C::SplitClips { items, at } => self.split_clips(items, *at),
+            C::SplitTextClip { item, at, character } => self.split_text_clip(*item, *at, *character),
             C::DuplicateClips { items } => self.duplicate(items),
             C::ReplaceClipMedia {
                 item,
@@ -1394,6 +1445,17 @@ impl Ed<'_> {
             }
             C::RemoveTrack { lane } => self.remove_lane(*lane),
             C::SetTrackFlag { lane, flag, value } => self.set_lane_flag(*lane, *flag, *value),
+            C::RenameTrack { lane, name } => self.rename_lane(*lane, name),
+            C::SetRippleMode { sequence, on } => self.sequence_mut(*sequence, |s| s.ripple_mode = *on),
+            C::SetRippleGroup { lane, name } => self.set_ripple_group(*lane,name),
+            C::RenameRippleGroup { sequence, from, to } => self.rename_ripple_group(*sequence,from,to),
+            C::GroupRippleDelete { item } => self.group_ripple_delete(*item),
+            C::GroupRippleMove { item,lane,start } => self.group_ripple_move(*item,*lane,*start),
+            C::GroupRippleSpeed { item,speed } => self.group_ripple_speed(*item,*speed),
+            C::GroupRippleTrim { item, edge, delta } => self.group_ripple_trim(*item,*edge,*delta),
+            C::GroupRippleInsert { media, lane, start } => self.group_ripple_insert(*media,*lane,*start),
+            C::ReorderTrack { lane, index } => self.reorder_lane(*lane, *index),
+            C::DuplicateTrack { lane } => self.duplicate_lane(*lane),
             C::AddTimeline => self.add_timeline(),
             C::RemoveTimeline { sequence } => self.remove_timeline(*sequence),
             C::SetTimelineVideo { sequence, frame } => {

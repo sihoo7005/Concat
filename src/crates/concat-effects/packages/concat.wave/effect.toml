@@ -1,0 +1,74 @@
+format = 2
+
+[effect]
+id = "concat.wave"
+name = "Wave"
+kind = "effect"
+category = "Distort"
+order = 5
+intensity = "amplitude"
+description = "A travelling sine wave over video, images or transparent titles. Vertical displacement by default."
+
+[[param]]
+key = "amplitude"
+label = "Amplitude"
+unit = "%"
+min = 0
+max = 15
+step = 0.01
+default = 0.4
+animate = true
+
+[[param]]
+key = "wavelength"
+label = "Wavelength"
+unit = "%"
+min = 5
+max = 200
+step = 0.1
+default = 10
+animate = true
+
+[[param]]
+key = "period"
+label = "Period"
+unit = "s"
+min = 0.05
+max = 10
+step = 0.01
+default = 0.35
+
+[[param]]
+key = "direction"
+label = "Direction"
+type = "enum"
+values = [0, 1]
+labels = ["Vertical", "Horizontal"]
+min = 0
+max = 1
+default = 0
+
+[[param]]
+key = "phase"
+label = "Phase"
+unit = "°"
+min = 0
+max = 360
+step = 1
+default = 0
+
+[[param]]
+key = "edge"
+label = "Edges"
+type = "enum"
+values = [0, 1]
+labels = ["Mirror", "Transparent"]
+min = 0
+max = 1
+default = 0
+
+[wgsl]
+entry = "effect.wgsl"
+
+[card]
+params = { amplitude = 9 }

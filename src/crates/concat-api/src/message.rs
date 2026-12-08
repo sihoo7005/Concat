@@ -241,6 +241,12 @@ pub enum Request {
         /// absent. An English-only model ignores it.
         #[serde(default)]
         language: Option<String>,
+        /// Optional absolute timeline start in seconds, paired with `end`.
+        #[serde(default)]
+        start: Option<f64>,
+        /// Optional absolute timeline end in seconds, paired with `start`.
+        #[serde(default)]
+        end: Option<f64>,
     },
     /// Puts heard words on the timeline as captions over their clip, each
     /// a title where it was said: one undo step.
@@ -1152,6 +1158,9 @@ pub enum Event {
         clip_id: String,
         /// What was heard, in order; empty when nothing was said.
         segments: Vec<CaptionSegment>,
+        /// Optional time-only trace from selected-range recognition.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics: Option<Value>,
     },
     /// A transcription did not finish. The job is over.
     #[serde(rename = "captions.failed")]

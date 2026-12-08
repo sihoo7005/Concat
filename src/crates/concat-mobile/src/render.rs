@@ -51,6 +51,8 @@ enum Msg {
         on: bool,
         duration: f64,
     },
+    PreviewRate { fps: u32 },
+    ProxyPolicy { policy: u32 },
     ResetStats,
 }
 
@@ -59,6 +61,7 @@ struct Doc {
     clips: Arc<Vec<ExportClip>>,
     /// The frame of the sequence showing.
     frame: Frame,
+    proxy_policy: u32,
 }
 
 impl Doc {
@@ -144,6 +147,13 @@ impl Handle {
         self.send(Msg::Playing { on, duration });
     }
 
+    /// Set the monitor-only sampling rate: 0 follows the document.
+    pub fn preview_rate(&self, fps: u32) {
+        self.send(Msg::PreviewRate { fps });
+    }
+
+    pub fn proxy_policy(&self, policy: u32) { self.send(Msg::ProxyPolicy { policy }); }
+
     /// The numbers so far.
     pub fn stats(&self) -> Stats {
         self.stats
@@ -176,6 +186,9 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
     let mut target: Option<target::Target> = None;
     let mut doc: Option<Doc> = None;
     let mut playing = false;
+    let mut proxy_policy = 1u32;
+    let mut preview_rate = 0u32;
+    let mut prefetch_phase = false;
     let mut duration = 0.0f64;
     let mut pending: Option<(f64, Instant)> = None;
     let mut next_frame = Instant::now();
@@ -257,7 +270,7 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                         .iter()
                         .map(|clip| clip.start + clip.duration)
                         .fold(0.0, f64::max);
-                    doc = Some(Doc { clips, frame });
+                    doc = Some(Doc { clips, frame, proxy_policy });
                     if pending.is_none() {
                         pending = Some((playback.position_now(), Instant::now()));
                     }
@@ -275,7 +288,30 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                         stat(&|stats| stats.late_frames = 0);
                     } else if let Some(target) = target.as_ref() {
                         target.monitor().shrink();
+                        if let Some(doc) = doc.as_ref() {
+                            target.cancel_prefetch(doc, playback.position_now());
+                        }
                     }
+                }
+                Msg::PreviewRate { fps } => {
+                    preview_rate = fps;
+                    next_frame = Instant::now();
+                    window_start = next_frame;
+                    window_frames = 0;
+                    prefetch_phase = false;
+                    stat(&|stats| { stats.late_frames = 0; stats.play_fps = 0.0; });
+                    if !playing {
+                        pending = Some((playback.position_now(), Instant::now()));
+                    }
+                }
+                Msg::ProxyPolicy { policy } => {
+                    proxy_policy = policy.min(2);
+                    if let Some(doc) = doc.as_mut() { doc.proxy_policy = proxy_policy; }
+                    if let (Some(target), Some(doc)) = (target.as_ref(), doc.as_ref()) {
+                        target.cancel_prefetch(doc, playback.position_now());
+                    }
+                    prefetch_phase = false;
+                    pending = Some((playback.position_now(), Instant::now()));
                 }
                 Msg::ResetStats => {
                     scrub_total = 0.0;
@@ -304,6 +340,15 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
         let (Some(drawing), Some(doc)) = (target.as_mut(), doc.as_ref()) else {
             continue;
         };
+        // Only the preview's plan and clock use the selected rate. The
+        // saved document, audio clock and export keep their original rate.
+        let preview_doc;
+        let doc = if playing && preview_rate != 0 {
+            let mut frame = doc.frame.clone();
+            frame.rate = if preview_rate == 60 { concat_doc::time::Rate::FPS_60 } else { concat_doc::time::Rate::FPS_30 };
+            preview_doc = Doc { clips: Arc::clone(&doc.clips), frame, proxy_policy: doc.proxy_policy };
+            &preview_doc
+        } else { doc };
         let fps = doc.frame.rate.display_per_second().max(1.0);
         let interval = Duration::from_secs_f64(1.0 / fps);
 
@@ -320,18 +365,25 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                 continue;
             }
             let drawn = drawing.draw(doc, at, true);
-            drawing.prefetch(doc, at);
+            // At 60 Hz a prefetch batch still covers several future
+            // frames. Avoid computing the same overlapping requests twice.
+            prefetch_phase = !prefetch_phase;
+            if fps <= 30.0 || prefetch_phase {
+                drawing.prefetch(doc, at);
+            }
             let (left, right) = playback.take_levels();
             let peak = f64::from(left.max(right));
             stat(&|stats| stats.audio_peak = stats.audio_peak.max(peak));
-            window_frames += 1;
+            if drawn.is_ok() { window_frames += 1; }
             let mut late = 0u64;
             next_frame += interval;
             let after = Instant::now();
             if next_frame < after {
                 // Late: the frames missed are skipped, not queued.
                 late = ((after - next_frame).as_secs_f64() / interval.as_secs_f64()).ceil() as u64;
-                next_frame = after + interval;
+                // Keep the original cadence instead of sleeping a full
+                // extra interval after a late frame.
+                next_frame += interval.mul_f64(late as f64);
             }
             let elapsed = window_start.elapsed();
             let window_fps = (elapsed >= Duration::from_secs(1)).then(|| {
@@ -393,7 +445,7 @@ fn spec(doc: &Doc, at: f64, size: (u32, u32), moving: bool) -> concat_host::prev
         width: size.0,
         height: size.1,
         moving,
-        proxy: false,
+        proxy: match doc.proxy_policy { 0 => true, 2 => false, _ => moving },
         color_space: concat_export::ColorSpace::of(&doc.frame.color),
         canvas: [canvas.r, canvas.g, canvas.b, canvas.a],
         nearest: false,
@@ -597,6 +649,14 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
             Some(())
         }
 
+        pub fn cancel_prefetch(&self, doc: &Doc, at: f64) {
+            let size = match self {
+                Target::Gpu(gpu) => fit(doc.size(), (gpu.config.width, gpu.config.height)),
+                Target::Cpu(cpu) => fit(doc.size(), cpu.size),
+            };
+            self.monitor().prefetch(Arc::clone(&doc.clips), &doc.frame, spec(doc, at, size, false), 0);
+        }
+
         pub fn prefetch(&self, doc: &Doc, at: f64) {
             let size = match self {
                 Target::Gpu(gpu) => fit(doc.size(), (gpu.config.width, gpu.config.height)),
@@ -606,7 +666,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
                 Arc::clone(&doc.clips),
                 &doc.frame,
                 spec(doc, at, size, true),
-                8,
+                3,
             );
         }
 
@@ -1037,6 +1097,7 @@ mod target {
         pub fn release_surface(self) -> Option<()> {
             match self {}
         }
+        pub fn cancel_prefetch(&self, _: &Doc, _: f64) {}
         pub fn prefetch(&self, _: &Doc, _: f64) {
             match *self {}
         }

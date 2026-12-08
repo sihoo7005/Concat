@@ -67,6 +67,8 @@ struct Vertex {
     shape_a: [f32; 4],
     shape_b: [f32; 4],
     shape_c: [f32; 4],
+    border: [f32;4],
+    border_width: f32,
 }
 
 /// Vertex data as raw bytes. `Vertex` is `repr(C)` and all `f32`, so its byte
@@ -257,6 +259,8 @@ struct VsIn {
     @location(7) shape_a: vec4<f32>,
     @location(8) shape_b: vec4<f32>,
     @location(9) shape_c: vec4<f32>,
+    @location(10) border: vec4<f32>,
+    @location(11) border_width: f32,
 }
 
 struct VsOut {
@@ -270,6 +274,8 @@ struct VsOut {
     @location(6) @interpolate(flat) shape_a: vec4<f32>,
     @location(7) @interpolate(flat) shape_b: vec4<f32>,
     @location(8) @interpolate(flat) shape_c: vec4<f32>,
+    @location(9) @interpolate(flat) border: vec4<f32>,
+    @location(10) @interpolate(flat) border_width: f32,
 }
 
 @vertex
@@ -285,6 +291,8 @@ fn vs_main(in: VsIn) -> VsOut {
     out.shape_a = in.shape_a;
     out.shape_b = in.shape_b;
     out.shape_c = in.shape_c;
+    out.border = in.border;
+    out.border_width = in.border_width;
     return out;
 }
 
@@ -308,7 +316,12 @@ fn shade(in: VsOut) -> vec4<f32> {
     let shaped = mask_coverage(in.shape_a, in.shape_b, in.shape_c, in.pic);
     let alpha = colour.a * in.opacity * mask.a * kept * shaped;
     // The fades: the colour scaled and offset.
-    let shaded = colour.rgb * in.scale + in.offset;
+    var border_mix = 0.0;
+    if (in.border_width > 0.0 && shaped > 0.0) {
+        let inner = mask_coverage_grown(in.shape_a,in.shape_b,in.shape_c,in.pic,-in.border_width);
+        border_mix = clamp(1.0-inner/shaped,0.0,1.0)*in.border.a;
+    }
+    let shaded = mix(colour.rgb,in.border.rgb,border_mix) * in.scale + in.offset;
     return vec4<f32>(shaded, alpha);
 }
 
@@ -1010,6 +1023,7 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 /// ground, and the pooled texture masking it - the one white pixel for a
 /// layer without a mask.
 struct Draw {
+    viewport: Option<[u32; 4]>,
     size: (u32, u32),
     texture: usize,
     blend: Blend,
@@ -1867,7 +1881,7 @@ impl WgpuCompositor {
             attributes: &wgpu::vertex_attr_array![
                 0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Float32,
                 4 => Float32x3, 5 => Float32x2, 6 => Float32x2,
-                7 => Float32x4, 8 => Float32x4, 9 => Float32x4
+                7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32
             ],
         };
 
@@ -2440,6 +2454,7 @@ impl WgpuCompositor {
         let ground = matches!(layer.blend, Blend::Lighten | Blend::Darken)
             .then(|| self.claim(plan.width, plan.height));
         draws.push(Draw {
+            viewport: layer.viewport.map(|_| layer.viewport_pixels(plan.width, plan.height)),
             size,
             texture,
             blend: layer.blend,
@@ -2453,6 +2468,7 @@ impl WgpuCompositor {
             opacity,
             layer.shading(),
             layer.shape_uniform(&geometry),
+            layer.border_uniform(),
             plan.width,
             plan.height,
         ));
@@ -2570,6 +2586,7 @@ impl WgpuCompositor {
         let (width, height) = geometry.fitted;
         let mask = self.mask_of(None);
         let draws = vec![Draw {
+            viewport: None,
             size: source_size,
             texture: source,
             blend: Blend::Normal,
@@ -2589,6 +2606,8 @@ impl WgpuCompositor {
                 shape_a: MaskUniform::NONE.a,
                 shape_b: MaskUniform::NONE.b,
                 shape_c: MaskUniform::NONE.c,
+                border: [0.0;4],
+                border_width: 0.0,
             }
         };
         let vertices = [
@@ -2615,6 +2634,7 @@ impl WgpuCompositor {
     ) {
         let mask = self.mask_of(None);
         draws.push(Draw {
+            viewport: None,
             size: (width, height),
             texture: index,
             blend: Blend::Normal,
@@ -2632,6 +2652,8 @@ impl WgpuCompositor {
             shape_a: MaskUniform::NONE.a,
             shape_b: MaskUniform::NONE.b,
             shape_c: MaskUniform::NONE.c,
+            border: [0.0;4],
+            border_width: 0.0,
         };
         vertices.extend_from_slice(&[
             corner(-1.0, 1.0, 0.0, 0.0),
@@ -3015,6 +3037,9 @@ impl WgpuCompositor {
         });
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         for &(index, draw) in draws {
+            let [x,y,w,h] = draw.viewport.unwrap_or([0,0,size.0,size.1]);
+            if w == 0 || h == 0 { continue; }
+            pass.set_scissor_rect(x,y,w,h);
             match draw.ground {
                 Some(ground) => {
                     let which = usize::from(draw.blend == Blend::Darken);
@@ -4274,6 +4299,7 @@ impl WgpuCompositor {
         opacity: f32,
         shading: Shading,
         shape: MaskUniform,
+        border: ([f32;4],f32),
         out_width: u32,
         out_height: u32,
     ) -> [Vertex; 6] {
@@ -4304,6 +4330,8 @@ impl WgpuCompositor {
                 shape_a: shape.a,
                 shape_b: shape.b,
                 shape_c: shape.c,
+                border: border.0,
+                border_width: border.1,
             }
         };
 

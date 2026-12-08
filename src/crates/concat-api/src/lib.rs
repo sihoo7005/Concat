@@ -532,8 +532,10 @@ impl Api {
                 clip_id,
                 model,
                 language,
+                start,
+                end,
             } => Ok(Reply::Started(
-                self.transcribe(&path, &clip_id, model, language)?,
+                self.transcribe(&path, &clip_id, model, language, start.zip(end), start.is_some() != end.is_some())?,
             )),
             Request::CaptionsPlace {
                 path,
@@ -1183,25 +1185,48 @@ impl Api {
         clip_id: &str,
         model: String,
         language: Option<String>,
+        range: Option<(f64,f64)>,
+        incomplete_range: bool,
     ) -> Result<Started, ApiError> {
-        let (request, project_path) = {
+        if incomplete_range { return Err(ApiError::invalid("Provide both range start and end")); }
+        let (request, project_path, mapping) = {
             let session = self.session(path)?;
-            let clip = facts(&session.document(), clip_id)?;
+            let document=session.document();
+            let clip = facts(&document, clip_id)?;
             let media = clip
                 .media
                 .as_ref()
                 .ok_or_else(|| ApiError::invalid(format!("clip {clip_id} has no file to hear")))?;
+            let mut source_start=clip.source_start;
+            let mut window=clip.duration*clip.speed;
+            let mut mapping=None;
+            if let Some((start,end))=range {
+                if !start.is_finite() || !end.is_finite() || start<clip.start || end>clip.start+clip.duration || end<=start {
+                    return Err(ApiError::invalid("Range must be inside the selected clip"));
+                }
+                let item=document.items.get(clip.id).ok_or_else(||ApiError::invalid("Clip missing"))?;
+                if item.sound.muted || document.lanes.get(item.lane).is_some_and(|lane|lane.muted) { return Err(ApiError::invalid("Selected audio is muted")); }
+                let dm::Content::Media(cut)=&item.content else { return Err(ApiError::invalid("Clip has no media")); };
+                let content_start=item.offset+concat_doc::TickDur::from_display_seconds(start-clip.start).ok_or_else(||ApiError::invalid("Invalid start"))?;
+                let content_end=item.offset+concat_doc::TickDur::from_display_seconds(end-clip.start).ok_or_else(||ApiError::invalid("Invalid end"))?;
+                let a=cut.time.source_of(content_start).ok_or_else(||ApiError::invalid("Unsupported time map"))?;
+                let b=cut.time.source_of(content_end).ok_or_else(||ApiError::invalid("Unsupported time map"))?;
+                if a==b {return Err(ApiError::invalid("Selected range has no audio duration"));}
+                if a>b {return Err(ApiError::invalid("Reverse playback transcription is not supported"));}
+                source_start=a.min(b).display_seconds();window=(a.max(b)-a.min(b)).display_seconds();
+                mapping=Some((cut.time.clone(),content_start,content_end,item.offset,clip.start,source_start));
+            }
             let request = concat_speech::transcribe::TranscribeRequest {
                 path: media.path.clone(),
                 audio_stream: clip.stream,
-                source_start: clip.source_start,
-                window: clip.duration * clip.speed,
+                source_start,
+                window,
                 language: (!concat_speech::transcribe::english_only(&model))
                     .then_some(language)
                     .flatten(),
                 model_id: model,
             };
-            (request, session.path().to_owned())
+            (request, session.path().to_owned(),mapping)
         };
         let started = Started {
             job: self.jobs.mint(),
@@ -1230,19 +1255,45 @@ impl Api {
                     });
                 }
             };
-            match transcriber.transcribe(&dirs, &request, said) {
-                Ok(segments) => Event::CaptionsDone {
-                    job,
-                    path: project_path,
-                    clip_id,
-                    segments: segments
+            let result = if mapping.is_some() {
+                transcriber.transcribe_diagnosed(&dirs, &request, said)
+                    .map(|(segments, trace)| (segments, Some(trace)))
+            } else {
+                transcriber.transcribe(&dirs, &request, said)
+                    .map(|segments| (segments, None))
+            };
+            match result {
+                Ok((segments, mut diagnostics)) => {
+                    if let Some(trace) = diagnostics.as_mut() {
+                        trace["finalSourceSegmentCount"] = serde_json::json!(segments.len());
+                        trace["finalSourceSeconds"] = serde_json::json!(segments.iter().take(128)
+                            .map(|s| [s.start, s.end]).collect::<Vec<_>>());
+                    }
+                    let mapped:Option<Vec<CaptionSegment>>=segments
                         .into_iter()
-                        .map(|segment| CaptionSegment {
-                            start: segment.start,
-                            end: segment.end,
+                        .map(|segment| {
+                            let (start,end)=if let Some((map,lo,hi,offset,clip_start,source_start))=&mapping {
+                                let a=timeline_for_source(map,*lo,*hi,*offset,*clip_start,source_start+segment.start)?;
+                                let b=timeline_for_source(map,*lo,*hi,*offset,*clip_start,source_start+segment.end)?;
+                                (a.min(b),a.max(b))
+                            } else {(segment.start,segment.end)};
+                            Some(CaptionSegment {
+                            start,
+                            end,
                             text: segment.text,
-                        })
-                        .collect(),
+                        })})
+                        .collect();
+                    match mapped {
+                        Some(segments) => {
+                            if let Some(trace) = diagnostics.as_mut() {
+                                trace["timelineSegmentCount"] = serde_json::json!(segments.len());
+                                trace["timelineSeconds"] = serde_json::json!(segments.iter().take(128)
+                                    .map(|s| [s.start, s.end]).collect::<Vec<_>>());
+                            }
+                            Event::CaptionsDone {job,path:project_path,clip_id,segments,diagnostics}
+                        },
+                        None=>Event::CaptionsFailed {job,path:project_path,error:ApiError::invalid("Cannot map transcription to timeline")},
+                    }
                 },
                 Err(halt) => Event::CaptionsFailed {
                     job,
@@ -1761,6 +1812,80 @@ impl Api {
     /// Only the ones not painted yet are painted; an edit to one caption
     /// paints that one. Add them to [`Session::flattened_clips`], which
     /// leaves them out.
+    pub fn title_sample(&self, path: &str, style: &wire::TextStyle) -> Result<Vec<u8>, ApiError> {
+        let session = self.session(path)?;
+        let frame = session.frame();
+        let title = style.doc().map_err(ApiError::invalid)?;
+        let width = f64::from(frame.width.get());
+        let height = f64::from(frame.height.get());
+        let scale = 480.0 / width.max(height);
+        self.titles.sample(&session.document(), &title, (width * scale).round().max(2.0) as u32, (height * scale).round().max(2.0) as u32)
+            .map_err(ApiError::failed)
+    }
+
+    /// The phone's draft never enters Session history. A new title is
+    /// simulated to determine its id, then the whole command is applied once.
+    fn text_edit_command(&self, path: &str, value: serde_json::Value) -> Result<DocCommand, ApiError> {
+        let document = self.session(path)?.document();
+        let decode = |value: serde_json::Value| -> Result<Command, ApiError> {
+            serde_json::from_value(value).map_err(|e| ApiError::invalid(e.to_string()))
+        };
+        if value.get("op").and_then(|v| v.as_str()) != Some("addStyledTextClip") {
+            return wire::to_doc(&document, &decode(value)?).map_err(ApiError::invalid);
+        }
+        let mut commands = Vec::new();
+        if let Some(fonts) = value.get("fonts").and_then(|v| v.as_array()) {
+            for font in fonts {
+                if font.get("op").and_then(|v| v.as_str()) != Some("addFont") {
+                    return Err(ApiError::invalid("Expected font registration"));
+                }
+                commands.push(wire::to_doc(&document, &decode(font.clone())?).map_err(ApiError::invalid)?);
+            }
+        }
+        let add = decode(value.get("add").cloned().unwrap_or_default())?;
+        if !matches!(&add, Command::AddTextClip { .. }) {
+            return Err(ApiError::invalid("Expected text creation"));
+        }
+        commands.push(wire::to_doc(&document, &add).map_err(ApiError::invalid)?);
+        let (after, applied) = concat_doc::commands::made(&document, &DocCommand::Batch { commands: commands.clone() })
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
+        let id = applied.created.and_then(|id| id.typed::<ItemId>()).ok_or_else(|| ApiError::invalid("No title created"))?;
+        let id = id.to_string();
+        let transform = serde_json::json!({"op":"setClipTransform","clipId":id,"scale":value.get("scale"),"offsetX":value.get("offsetX"),"offsetY":value.get("offsetY")});
+        commands.push(wire::to_doc(&after, &decode(transform)?).map_err(ApiError::invalid)?);
+        if let Some(motion) = value.get("motion") {
+            let patch = serde_json::json!({"op":"updateClip","clipId":id,"patch":{"motion":motion}});
+            commands.push(wire::to_doc(&after, &decode(patch)?).map_err(ApiError::invalid)?);
+        }
+        if let Some(effects) = value.get("videoEffects") {
+            let patch = serde_json::json!({"op":"updateClip","clipId":id,"patch":{"videoEffects":effects}});
+            commands.push(wire::to_doc(&after, &decode(patch)?).map_err(ApiError::invalid)?);
+        }
+        Ok(DocCommand::Batch { commands })
+    }
+
+    /// Render a private document snapshot, without saving or creating undo steps.
+    pub fn draft_pictures(&self, path: &str, value: serde_json::Value) -> Result<(Vec<ExportClip>, Option<(f64, f64)>), ApiError> {
+        let session = self.session(path)?;
+        let document = session.document();
+        let command = self.text_edit_command(path, value)?;
+        let (draft, applied) = concat_doc::commands::made(&document, &command).map_err(|e| ApiError::invalid(e.to_string()))?;
+        let created = applied.created.and_then(|id| id.typed::<ItemId>()).and_then(|id| draft.items.get(id)).map(|item| (item.start.display_seconds(), (item.start + item.len).display_seconds()));
+        let frame = session.frame();
+        let mut clips = draft.view.showing.map(|sequence| concat_export::flatten::clips(&draft, sequence, Some(Path::new(session.path())))).unwrap_or_default();
+        let (width, height) = checked_size(frame.width.get(), frame.height.get())?;
+        clips.extend(self.titles.clips_live(&draft, width, height).into_iter().map(|title| {
+            if let Some(held) = title.held { self.monitor.hold_sparse(Path::new(&title.clip.path), held); }
+            title.clip
+        }));
+        Ok((clips, created))
+    }
+
+    pub fn commit_text_draft(&mut self, path: &str, value: serde_json::Value) -> Result<EditorView, ApiError> {
+        let command = self.text_edit_command(path, value)?;
+        self.apply_doc(path, command)
+    }
+
     pub fn title_pictures(&self, path: &str) -> Result<Vec<ExportClip>, ApiError> {
         let session = self.session(path)?;
         let frame = session.frame();
@@ -2139,6 +2264,20 @@ fn caption_look(placement: Option<&str>, size: Option<&str>) -> Result<(f64, f64
         }
     };
     Ok((offset, font_size))
+}
+
+fn timeline_for_source(map:&dm::TimeMap, start:concat_doc::Tick, end:concat_doc::Tick, offset:concat_doc::Tick, clip_start:f64, source:f64)->Option<f64>{
+    let target=concat_doc::Tick::from_display_seconds(source)?;
+    let first=map.source_of(start)?;let last=map.source_of(end)?;
+    let target=target.clamp(first.min(last),first.max(last));
+    let forward=last>first;
+    let (mut low,mut high)=(start.get(),end.get());
+    while low<high {
+        let mid=low+(high-low)/2;
+        let value=map.source_of(concat_doc::Tick::new(mid))?;
+        if (forward && value<target)||(!forward && value>target) {low=mid+1}else{high=mid}
+    }
+    Some(clip_start+(concat_doc::Tick::new(low)-offset).display_seconds())
 }
 
 fn facts(document: &Model, clip_id: &str) -> Result<Facts, ApiError> {

@@ -133,6 +133,69 @@ fn call_with(api: &Mutex<Api>, request: &str) -> String {
             )));
         }
     };
+    // The Android font picker uses the same font database as title rendering.
+    match request.get("method").and_then(Value::as_str) {
+        Some("text.commitDraft") => {
+            let Some(path) = request.get("path").and_then(Value::as_str) else { return refused(ApiError::invalid("Missing project")); };
+            let Ok(mut api) = api.lock() else { return refused(ApiError::failed("Editor unavailable")); };
+            return match api.commit_text_draft(path, request.get("command").cloned().unwrap_or_default()) {
+                Ok(view) => match api.open_session(path) {
+                    Ok(session) => crate::view::reply(&view, &session.document()).to_string(),
+                    Err(error) => refused(error),
+                },
+                Err(error) => refused(error),
+            };
+        }
+        Some("fonts.list") => {
+            static FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            let mut families = FAMILIES.get_or_init(|| concat_text::Fonts::new().families()).clone();
+            if let Some(path) = request.get("path").and_then(Value::as_str) {
+                if let Ok(api) = api.lock() {
+                    if let Ok(session) = api.open_session(path) {
+                        for font in &session.document().fonts {
+                            families.extend(concat_text::families_in(std::path::Path::new(&font.path)));
+                        }
+                    }
+                }
+            }
+            families.sort();
+            families.dedup();
+            return serde_json::json!({"result": families}).to_string();
+        }
+        Some("text.sample") => {
+            use base64::Engine as _;
+            let Some(path) = request.get("path").and_then(Value::as_str) else {
+                return refused(ApiError::invalid("Missing project"));
+            };
+            let style: concat_api::wire::TextStyle = match serde_json::from_value(request.get("style").cloned().unwrap_or(Value::Null)) {
+                Ok(style) => style,
+                Err(error) => return refused(ApiError::invalid(error.to_string())),
+            };
+            if style.content.chars().count() > 2000 || !style.font_size.is_finite() || !(0.01..=0.3).contains(&style.font_size) {
+                return refused(ApiError::invalid("Invalid draft size or length"));
+            }
+            let Ok(api) = api.lock() else { return refused(ApiError::failed("Editor unavailable")); };
+            return match api.title_sample(path, &style) {
+                Ok(png) => serde_json::json!({"result": {"png": base64::engine::general_purpose::STANDARD.encode(png)}}).to_string(),
+                Err(error) => refused(error),
+            };
+        }
+        Some("fonts.inspect") => {
+            let Some(path) = request.get("file").and_then(Value::as_str) else {
+                return refused(ApiError::invalid("Missing font file"));
+            };
+            let path = std::path::Path::new(path);
+            if !path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 64*1024*1024) {
+                return refused(ApiError::invalid("Invalid font file or size"));
+            }
+            let families = concat_text::families_in(path);
+            if families.is_empty() {
+                return refused(ApiError::invalid("No font family found"));
+            }
+            return serde_json::json!({"result": families}).to_string();
+        }
+        _ => {}
+    }
     // The project folder the request names, whose open session a view is
     // read from.
     let path = request

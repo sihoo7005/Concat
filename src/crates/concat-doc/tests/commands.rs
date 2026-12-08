@@ -2133,6 +2133,55 @@ fn cutout_stabilize_voice_and_strokes() {
 }
 
 #[test]
+fn manual_text_split_preserves_words_runs_and_motion() {
+    let mut h = project();
+    let id: ItemId = created(&exec(&mut h, Command::AddTextClip {
+        start: Tick::ZERO,
+        len: Some(len(2.0)),
+        lane: None,
+        above: false,
+        offset_y: Some(0.35),
+        title: Some(Title {
+            content: "안녕 😀 세상".into(),
+            runs: vec![concat_doc::model::TextRun {
+                start: 1, end: 6,
+                color: Some(Color::rgb(255, 0, 0)),
+                font_weight: Some(800.0),
+                ..Default::default()
+            }],
+            ..Title::default()
+        }),
+    }));
+    let motion = Motion {
+        enter: Some(Move { name: "zoom-in".into(), len: len(0.05) }),
+        ..Default::default()
+    };
+    exec(&mut h, Command::UpdateClip { item: id, patch: ItemPatch {
+        motion: Some(motion.clone()), ..Default::default()
+    }});
+    let tail: ItemId = created(&exec(&mut h, Command::SplitTextClip {
+        item: id, at: secs(0.75), character: 4,
+    }));
+    let head = item(&h,id);
+    let right = item(&h,tail);
+    let Content::Title(a) = &head.content else { panic!("not text") };
+    let Content::Title(b) = &right.content else { panic!("not text") };
+    assert_eq!(a.content, "안녕 😀");
+    assert_eq!(b.content, " 세상");
+    assert_eq!((a.runs[0].start,a.runs[0].end),(1,4));
+    assert_eq!((b.runs[0].start,b.runs[0].end),(0,2));
+    assert_eq!(a.runs[0].color,b.runs[0].color);
+    assert_eq!(a.runs[0].font_weight,b.runs[0].font_weight);
+    assert_eq!(head.picture.motion,motion);
+    assert_eq!(right.picture.motion,motion);
+    assert_eq!(head.picture.offset_y.value,right.picture.offset_y.value);
+    assert_eq!(head.len,len(0.75));
+    assert_eq!(right.start,secs(0.75));
+    assert_eq!(right.len,len(1.25));
+    assert!(try_exec(&mut h,Command::SplitTextClip{item:id,at:secs(0.25),character:0}).is_err());
+}
+
+#[test]
 fn words_styled_apart_and_given_back() {
     let mut h = project();
     let t: ItemId = created(&exec(
@@ -2340,4 +2389,303 @@ fn labels_are_plain_words() {
         .label(),
         "Split clip"
     );
+}
+
+#[test]
+fn mobile_track_management_v033() {
+    let mut h = project();
+    let lane = lanes(&h)[0];
+    let media = add_media(&mut h, video("sample", 3.0));
+    let clip: ItemId = created(&exec(&mut h, Command::AddClip { media, lane, start: secs(2.0), ripple: false }));
+    exec(&mut h, Command::RenameTrack { lane, name: "Source".into() });
+    exec(&mut h, Command::ReorderTrack { lane, index: 2 });
+    assert_eq!(lanes(&h)[2], lane);
+    let copy: LaneId = created(&exec(&mut h, Command::DuplicateTrack { lane }));
+    assert_eq!(lanes(&h)[3], copy);
+    assert_eq!(m(&h).lanes.get(copy).unwrap().name, "Source copy");
+    let copies: Vec<_> = m(&h).items.index().on_lane(copy).collect();
+    assert_eq!(copies.len(), 1);
+    let copied = item(&h, copies[0].0);
+    let original = item(&h, clip);
+    assert_eq!(copied.start, original.start);
+    assert_eq!(copied.len, original.len);
+    assert_eq!(copied.content, original.content);
+    exec(&mut h, Command::SetTrackFlag { lane, flag: LaneFlag::Locked, value: true });
+    assert!(matches!(try_exec(&mut h, Command::RemoveTrack { lane }), Err(CommandError::Refused(_))));
+    assert!(matches!(try_exec(&mut h, Command::RenameTrack { lane, name: "Changed".into() }), Err(CommandError::Refused(_))));
+    assert!(matches!(try_exec(&mut h, Command::Batch { commands: vec![Command::SetTrackFlag { lane, flag: LaneFlag::Locked, value: false }, Command::RemoveTrack { lane }] }), Err(CommandError::Refused(_))));
+    assert!(m(&h).lanes.get(lane).unwrap().locked);
+    exec(&mut h, Command::SetTrackFlag { lane, flag: LaneFlag::Locked, value: false });
+    exec(&mut h, Command::RemoveTrack { lane });
+    assert!(!m(&h).items.contains(clip));
+    assert!(m(&h).lanes.contains(copy));
+}
+
+#[test]
+fn mobile_new_title_skips_hidden_lane_v033() {
+    let mut h = project();
+    let bottom = lanes(&h)[0];
+    exec(&mut h, Command::SetTrackFlag { lane: bottom, flag: LaneFlag::Visible, value: false });
+    let id: ItemId = created(&exec(&mut h, Command::AddTextClip {
+        start: secs(0.137), len: Some(len(3.0)), lane: None, above: true, offset_y: None,
+        title: Some(Title { content: "Draft".into(), ..Title::default() }),
+    }));
+    assert!(m(&h).lanes.get(item(&h,id).lane).unwrap().visible);
+}
+
+#[test]
+fn mobile_all_eight_keys_v034() {
+    let mut h=project();
+    let media=add_media(&mut h,video("animated",4.0));
+    let id=clip_at(&mut h,media,0.0);
+    let ease=Ease::Bezier{x1:0.42,y1:0.0,x2:0.58,y2:1.0};
+    let values=[
+        (KeyProperty::Scale,1.0,2.0),
+        (KeyProperty::OffsetX,0.0,0.2),
+        (KeyProperty::OffsetY,0.0,-0.3),
+        (KeyProperty::Rotation,0.0,45.0),
+        (KeyProperty::StretchX,1.0,1.3),
+        (KeyProperty::StretchY,1.0,0.7),
+        (KeyProperty::Opacity,1.0,0.25),
+        (KeyProperty::Volume,1.0,0.0),
+    ];
+    let mut commands=Vec::new();
+    for (property,a,b) in values {
+        commands.push(Command::SetClipKey{item:id,property,at:secs(0.0),value:a,ease:Ease::LINEAR});
+        commands.push(Command::SetClipKey{item:id,property,at:secs(3.0),value:b,ease:ease.clone()});
+    }
+    exec(&mut h,Command::Batch{commands});
+    let clip=item(&h,id);
+    let p=&clip.picture;
+    for (keys,(_,_,b)) in [&p.scale.keys,&p.offset_x.keys,&p.offset_y.keys,&p.rotation.keys,&p.stretch_x.keys,&p.stretch_y.keys,&p.opacity.keys,&clip.sound.volume.keys].into_iter().zip(values) {
+        assert_eq!(keys.len(),2);
+        assert_eq!(keys[1].value,b);
+        assert_eq!(keys[1].ease,ease);
+    }
+    exec(&mut h,Command::Batch{commands:values.into_iter().map(|(property,_,_)|Command::ClearClipKey{item:id,property,at:secs(3.0)}).collect()});
+    let clip=item(&h,id);
+    assert_eq!(clip.sound.volume.keys.len(),1);
+    assert_eq!(clip.picture.opacity.keys.len(),1);
+    assert_eq!(clip.picture.stretch_x.keys.len(),1);
+}
+
+#[test]
+fn mobile_non_ripple_insert_does_not_shift_v034() {
+    let mut h=project();
+    let lane=lanes(&h)[0];
+    let media=add_media(&mut h,video("source",2.0));
+    let existing:ItemId=created(&exec(&mut h,Command::AddClip{media,lane,start:secs(4.0),ripple:false}));
+    let conflicting:ItemId=created(&exec(&mut h,Command::AddClip{media,lane,start:secs(3.0),ripple:false}));
+    assert_ne!(item(&h,conflicting).lane,lane);
+    assert_eq!(item(&h,existing).start,secs(4.0));
+    let inserted:ItemId=created(&exec(&mut h,Command::AddClip{media,lane,start:secs(1.0),ripple:false}));
+    assert_eq!(item(&h,inserted).start,secs(1.0));
+    assert_eq!(item(&h,existing).start,secs(4.0));
+}
+
+#[test]
+fn mobile_wave_draft_undo_v036() {
+    let mut h=project();
+    let id:ItemId=created(&exec(&mut h,Command::AddTextClip{
+        start:secs(0.0),len:Some(len(3.0)),lane:None,above:true,offset_y:None,
+        title:Some(Title{content:"Wave".into(),..Title::default()}),
+    }));
+    let original=h.current().clone();
+    let steps=h.undo_len();
+    let adjust=Command::UpdateClip{item:id,patch:ItemPatch{
+        effects:Some(vec![Effect::new(placeholder(),"concat.mono"),Effect::new(placeholder(),"concat.wave")]),
+        ..ItemPatch::default()
+    }};
+    for _ in 0..8 {
+        let (draft,_)=concat_doc::commands::made(h.current(),&adjust).unwrap();
+        assert_eq!(draft.tables().items.get(id).unwrap().effects.len(),2);
+        assert_eq!(h.current().revision(),original.revision());
+        assert_eq!(h.undo_len(),steps);
+    }
+    exec(&mut h,adjust);
+    assert_eq!(h.undo_len(),steps+1);
+    assert_eq!(item(&h,id).effects.len(),2);
+    h.undo().unwrap();
+    assert_eq!(item(&h,id).effects.len(),0);
+    h.redo().unwrap();
+    assert_eq!(item(&h,id).effects.len(),2);
+}
+
+#[test]
+fn mobile_group_ripple_v037() {
+    let mut h=project();
+    let ls=lanes(&h);let seq=showing(&h);
+    let source=add_media(&mut h,video("source",6.0));
+    let short=add_media(&mut h,video("insert",2.0));
+    let a:ItemId=created(&exec(&mut h,Command::AddClip{media:source,lane:ls[0],start:secs(0.0),ripple:false}));
+    let b:ItemId=created(&exec(&mut h,Command::AddClip{media:source,lane:ls[1],start:secs(0.0),ripple:false}));
+    let c:ItemId=created(&exec(&mut h,Command::AddClip{media:source,lane:ls[2],start:secs(0.0),ripple:false}));
+    let outside=item(&h,c);
+    exec(&mut h,Command::SetRippleGroup{lane:ls[0],name:"Sync".into()});
+    exec(&mut h,Command::SetRippleGroup{lane:ls[1],name:"Sync".into()});
+    assert!(try_exec(&mut h,Command::GroupRippleInsert{media:short,lane:ls[0],start:secs(2.0)}).is_err());
+    exec(&mut h,Command::SetRippleMode{sequence:seq,on:true});
+    let steps=h.undo_len();
+    let inserted:ItemId=created(&exec(&mut h,Command::GroupRippleInsert{media:short,lane:ls[0],start:secs(2.0)}));
+    assert_eq!(h.undo_len(),steps+1);
+    assert_eq!(item(&h,inserted).start,secs(2.0));
+    assert_eq!(item(&h,a).len,len(2.0));
+    assert_eq!(item(&h,b).len,len(2.0));
+    for lane in [ls[0],ls[1]] {
+        let tail=m(&h).items.index().on_lane(lane).find(|(_,s,_)|*s==secs(4.0)).unwrap().0;
+        assert_eq!(item(&h,tail).len,len(4.0));
+        assert_eq!(item(&h,tail).offset,secs(2.0));
+    }
+    assert_eq!(item(&h,c),outside);
+    let steps=h.undo_len();
+    exec(&mut h,Command::GroupRippleDelete{item:inserted});
+    assert_eq!(h.undo_len(),steps+1);
+    assert!(!m(&h).items.contains(inserted));
+    assert_eq!(m(&h).items.index().on_lane(ls[1]).count(),2);
+    assert!(m(&h).items.index().on_lane(ls[1]).any(|(_,s,_)|s==secs(2.0)));
+    exec(&mut h,Command::GroupRippleTrim{item:a,edge:Edge::Tail,delta:dur(-0.5)});
+    assert_eq!(item(&h,a).len,len(1.5));
+    assert_eq!(item(&h,b).len,len(1.5));
+    assert!(m(&h).items.index().on_lane(ls[1]).any(|(_,s,_)|s==secs(1.5)));
+    exec(&mut h,Command::GroupRippleTrim{item:a,edge:Edge::Tail,delta:dur(0.5)});
+    assert_eq!(item(&h,a).len,len(2.0));
+    assert!(m(&h).items.index().on_lane(ls[1]).any(|(_,s,_)|s==secs(2.0)));
+    assert_eq!(item(&h,c),outside);
+    exec(&mut h,Command::RenameRippleGroup{sequence:seq,from:"Sync".into(),to:"New".into()});
+    let loaded=concat_doc::file::read(concat_doc::file::write(h.current()).as_bytes()).unwrap().document;
+    assert!(loaded.tables().sequences.get(seq).unwrap().ripple_mode);
+    assert_eq!(loaded.tables().lanes.get(ls[0]).unwrap().ripple_group,"New");
+    assert_eq!(loaded.tables().lanes.get(ls[1]).unwrap().ripple_group,"New");
+    exec(&mut h,Command::SetTrackFlag{lane:ls[1],flag:LaneFlag::Locked,value:true});
+    let before=h.current().clone();let steps=h.undo_len();
+    assert!(try_exec(&mut h,Command::GroupRippleDelete{item:a}).is_err());
+    assert_eq!(h.current().revision(),before.revision());assert_eq!(h.undo_len(),steps);
+    exec(&mut h,Command::SetTrackFlag{lane:ls[1],flag:LaneFlag::Locked,value:false});
+    exec(&mut h,Command::RenameRippleGroup{sequence:seq,from:"New".into(),to:String::new()});
+    assert!(m(&h).lanes.get(ls[0]).unwrap().ripple_group.is_empty());
+    let before_b=item(&h,b);
+    exec(&mut h,Command::GroupRippleDelete{item:a});
+    assert_eq!(item(&h,b),before_b);
+}
+#[test]
+fn mobile_group_ripple_caption_boundary_v037() {
+    let mut h=project();let ls=lanes(&h);let seq=showing(&h);
+    let media=add_media(&mut h,video("video",4.0));
+    let video:ItemId=created(&exec(&mut h,Command::AddClip{media,lane:ls[0],start:secs(0.0),ripple:false}));
+    let title:ItemId=created(&exec(&mut h,Command::AddTextClip{
+        start:secs(1.0),len:Some(len(4.0)),lane:Some(ls[1]),above:false,offset_y:None,
+        title:Some(Title{content:"Do not auto-split".into(),..Title::default()})
+    }));
+    assert_eq!(item(&h,title).lane,ls[1]);
+    exec(&mut h,Command::SetRippleGroup{lane:ls[0],name:"Sync".into()});
+    exec(&mut h,Command::SetRippleGroup{lane:ls[1],name:"Sync".into()});
+    exec(&mut h,Command::SetRippleMode{sequence:seq,on:true});
+    let before=h.current().clone();let steps=h.undo_len();
+    assert!(try_exec(&mut h,Command::GroupRippleDelete{item:video}).is_err());
+    assert!(try_exec(&mut h,Command::GroupRippleInsert{media,lane:ls[0],start:secs(2.0)}).is_err());
+    assert_eq!(h.current().revision(),before.revision());assert_eq!(h.undo_len(),steps);
+    assert_eq!(item(&h,title).len,len(4.0));
+}
+
+#[test]
+fn mobile_group_move_speed_v038(){
+    let mut h=project();let ls=lanes(&h);let seq=showing(&h);
+    let media=add_media(&mut h,video("move",2.0));
+    let a:ItemId=created(&exec(&mut h,Command::AddClip{media,lane:ls[0],start:secs(0.0),ripple:false}));
+    let b:ItemId=created(&exec(&mut h,Command::AddTextClip{start:secs(0.25),len:Some(len(0.5)),lane:Some(ls[1]),above:false,offset_y:None,title:Some(Title{content:"Caption".into(),..Title::default()})}));
+    let later:ItemId=created(&exec(&mut h,Command::AddClip{media,lane:ls[1],start:secs(6.0),ripple:false}));
+    let outside:ItemId=created(&exec(&mut h,Command::AddClip{media,lane:ls[2],start:secs(0.0),ripple:false}));
+    let untouched=item(&h,outside);
+    exec(&mut h,Command::SetRippleGroup{lane:ls[0],name:"Sync".into()});
+    exec(&mut h,Command::SetRippleGroup{lane:ls[1],name:"Sync".into()});
+    exec(&mut h,Command::SetRippleMode{sequence:seq,on:true});
+    let steps=h.undo_len();
+    exec(&mut h,Command::GroupRippleMove{item:a,lane:ls[0],start:secs(3.0)});
+    assert_eq!(h.undo_len(),steps+1);
+    assert_eq!(item(&h,a).start,secs(3.0));assert_eq!(item(&h,b).start,secs(3.25));
+    assert_eq!(item(&h,later).start,secs(6.0));assert_eq!(item(&h,outside),untouched);
+    let revision=h.current().revision();
+    assert!(try_exec(&mut h,Command::GroupRippleMove{item:a,lane:ls[2],start:secs(3.0)}).is_err());
+    assert!(try_exec(&mut h,Command::GroupRippleMove{item:a,lane:ls[0],start:secs(5.8)}).is_err());
+    assert_eq!(h.current().revision(),revision);
+    let steps=h.undo_len();
+    exec(&mut h,Command::GroupRippleSpeed{item:a,speed:speed_from_decimal(2.0).unwrap()});
+    assert_eq!(h.undo_len(),steps+1);assert_eq!(item(&h,a).len,len(1.0));
+    assert_eq!(item(&h,later).start,secs(5.0));assert_eq!(item(&h,b).start,secs(3.125));assert_eq!(item(&h,b).len,len(0.25));
+    assert_eq!(item(&h,outside),untouched);
+    exec(&mut h,Command::GroupRippleSpeed{item:a,speed:speed_from_decimal(1.0).unwrap()});
+    assert_eq!(item(&h,a).len,len(2.0));assert_eq!(item(&h,later).start,secs(6.0));
+    exec(&mut h,Command::SetTrackFlag{lane:ls[1],flag:LaneFlag::Locked,value:true});
+    let revision=h.current().revision();
+    assert!(try_exec(&mut h,Command::GroupRippleMove{item:a,lane:ls[0],start:secs(1.0)}).is_err());
+    assert!(try_exec(&mut h,Command::GroupRippleSpeed{item:a,speed:speed_from_decimal(2.0).unwrap()}).is_err());
+    assert_eq!(h.current().revision(),revision);
+}
+#[test]
+fn mobile_history_archive_v038(){
+    let mut h=project();let lane=lanes(&h)[0];
+    let media=add_media(&mut h,video("history",2.0));
+    let a=clip_at(&mut h,media,0.0);let b=clip_at(&mut h,media,3.0);
+    let final_model=without_view(m(&h));
+    h.undo().unwrap();
+    let current_model=without_view(m(&h));
+    let load=|d:&Document<Model>|concat_doc::file::read(concat_doc::file::write(d).as_bytes()).unwrap().document;
+    let make=|step:&concat_doc::Step<Model,Command,()>|(load(step.before()),load(step.after()),step.label().to_owned(),(),());
+    let cursor=h.undo_len();let redo=h.redo_len();
+    let steps:Vec<_>=h.undo_steps().map(make).collect::<Vec<_>>().into_iter().rev().chain(h.redo_steps().map(make)).collect();
+    let mut restored:Hist=History::new(load(h.current()),Budget::default());
+    assert!(restored.restore_steps(steps.clone(),cursor,Origin(0)));
+    assert_eq!(restored.undo_len(),cursor);assert_eq!(restored.redo_len(),redo);
+    assert_eq!(without_view(m(&restored)),current_model);
+    restored.redo().unwrap();assert_eq!(without_view(m(&restored)),final_model);
+    restored.undo().unwrap();assert!(!m(&restored).items.contains(b));
+    let new=clip_at(&mut restored,media,5.0);assert_ne!(new,b);assert_ne!(new,a);assert!(!restored.can_redo());
+    assert!(!restored.restore_steps(steps,cursor,Origin(0)));
+}
+#[test]
+fn mobile_single_key_move_v038(){
+    let mut h=project();let media=add_media(&mut h,video("key",4.0));let clip=clip_at(&mut h,media,0.0);
+    let ease=Ease::Bezier{x1:0.42,y1:0.0,x2:0.58,y2:1.0};
+    exec(&mut h,Command::SetClipKey{item:clip,property:KeyProperty::Scale,at:secs(1.0),value:2.0,ease:ease.clone()});
+    exec(&mut h,Command::SetClipKey{item:clip,property:KeyProperty::Opacity,at:secs(1.0),value:0.5,ease:Ease::LINEAR});
+    let steps=h.undo_len();
+    exec(&mut h,Command::Batch{commands:vec![Command::ClearClipKey{item:clip,property:KeyProperty::Scale,at:secs(1.0)},Command::SetClipKey{item:clip,property:KeyProperty::Scale,at:secs(2.0),value:2.0,ease:ease.clone()}]});
+    let i=item(&h,clip);
+    assert_eq!(h.undo_len(),steps+1);
+    assert_eq!(i.picture.scale.keys[0].at,secs(2.0));assert_eq!(i.picture.scale.keys[0].ease,ease);
+    assert_eq!(i.picture.opacity.keys[0].at,secs(1.0));
+}
+
+#[test]
+fn mobile_group_speed_sync_v039(){
+    let mut h=project();let ls=lanes(&h);let seq=showing(&h);
+    let source=add_media(&mut h,video("source",8.0));
+    let overlay=add_media(&mut h,video("overlay",4.0));
+    let a:ItemId=created(&exec(&mut h,Command::AddClip{media:source,lane:ls[0],start:secs(0.0),ripple:false}));
+    let b:ItemId=created(&exec(&mut h,Command::AddClip{media:overlay,lane:ls[1],start:secs(6.0),ripple:false}));
+    let cap:ItemId=created(&exec(&mut h,Command::AddTextClip{start:secs(7.0),len:Some(len(2.0)),lane:Some(ls[2]),above:false,offset_y:None,title:Some(Title{content:"Keep entire caption".into(),..Title::default()})}));
+    let outside:ItemId=created(&exec(&mut h,Command::AddClip{media:overlay,lane:ls[3],start:secs(7.0),ripple:false}));
+    let untouched=item(&h,outside);
+    for lane in [ls[0],ls[1],ls[2]]{exec(&mut h,Command::SetRippleGroup{lane,name:"Sync".into()});}
+    exec(&mut h,Command::SetRippleMode{sequence:seq,on:true});
+    exec(&mut h,Command::SetClipKey{item:cap,property:KeyProperty::Scale,at:secs(0.5),value:1.5,ease:Ease::LINEAR});
+    let original_count=m(&h).items.len();let steps=h.undo_len();
+    exec(&mut h,Command::GroupRippleSpeed{item:a,speed:speed_from_decimal(2.0).unwrap()});
+    assert_eq!(h.undo_len(),steps+1);assert_eq!(m(&h).items.len(),original_count);
+    assert_eq!(item(&h,a).len,len(4.0));
+    let overlay=item(&h,b);assert_eq!(overlay.start,secs(3.0));assert_eq!(overlay.len,len(3.0));
+    let Content::Media(cut)=overlay.content else{panic!("overlay type changed")};
+    assert_eq!(cut.time.source_of(secs(0.0)),Some(secs(0.0)));
+    assert_eq!(cut.time.source_of(secs(1.0)),Some(secs(2.0)));
+    assert_eq!(cut.time.source_of(secs(3.0)),Some(secs(4.0)));
+    let caption=item(&h,cap);assert_eq!(caption.start,secs(3.5));assert_eq!(caption.len,len(1.5));
+    let Content::Title(title)=caption.content else{panic!("caption type changed")};
+    assert_eq!(title.content,"Keep entire caption");
+    assert_eq!(caption.picture.scale.keys[0].at,secs(0.25));
+    assert_eq!(item(&h,outside),untouched);
+    // The piecewise map can itself be retimed again, with no split or source loss.
+    exec(&mut h,Command::GroupRippleSpeed{item:a,speed:speed_from_decimal(1.0).unwrap()});
+    assert_eq!(item(&h,b).start,secs(6.0));assert_eq!(item(&h,b).len,len(4.0));
+    assert_eq!(item(&h,cap).start,secs(7.0));assert_eq!(item(&h,cap).len,len(2.0));
+    assert_eq!(m(&h).items.len(),original_count);assert_eq!(item(&h,outside),untouched);
 }

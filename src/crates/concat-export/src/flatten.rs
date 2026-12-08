@@ -598,7 +598,37 @@ fn riding(item: &Item, mask: &Mask) -> Option<RidingMask> {
         MaskMode::Unknown(_) => return None,
     };
     let t = |number: &Animated<f64>| track(item, number);
+    // Reserved, non-cutting mask metadata is kept by older document
+    // readers. Only our exact static marker denotes a screen-space clip.
+    let viewport = if mask.name == "concat.viewport.v1"
+        && matches!(mask.mode, MaskMode::None)
+        && matches!(shape, EngineShape::Rectangle)
+    {
+        let x = 0.5 + mask.x.value;
+        let y = 0.5 + mask.y.value;
+        let rect = [x - width.value / 2.0, y - height.value / 2.0,
+                    x + width.value / 2.0, y + height.value / 2.0];
+        (rect.iter().all(|v| v.is_finite())
+            && rect[0] < rect[2] && rect[1] < rect[3])
+            .then_some(rect.map(|v| v.clamp(0.0, 1.0)))
+    } else { None };
+    // Non-cutting marker remains readable by older versions of the document.
+    let picture_border = if mode == EngineMode::None && shape == EngineShape::Rectangle {
+        mask.name.strip_prefix("concat.border.v1:#").and_then(|hex| {
+            if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+            let rgba = u32::from_str_radix(hex, 16).ok()?;
+            let w = width.value;
+            if !w.is_finite() || w <= 0.0 { return None; }
+            Some([((rgba >> 24) & 255) as f64 / 255.0,
+                  ((rgba >> 16) & 255) as f64 / 255.0,
+                  ((rgba >> 8) & 255) as f64 / 255.0,
+                  (rgba & 255) as f64 / 255.0, w.clamp(0.0, 0.15)])
+        })
+    } else { None };
     Some(RidingMask {
+        picture_border,
+        viewport,
+        picture_round: mask.name == "concat.rounded.v1" && matches!(shape, EngineShape::Rectangle) && matches!(mode, EngineMode::Intersect),
         base: StackedMask {
             shape: ShapeMask {
                 shape,

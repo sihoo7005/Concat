@@ -47,6 +47,9 @@
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use sha2::{Sha256,Digest};
+use serde::{Serialize,Deserialize};
+use concat_doc::id::TypedId;
 
 use concat_doc::commands::{self, Applied, Command};
 use concat_doc::file::Note;
@@ -120,6 +123,73 @@ pub struct PendingSave {
     /// Where this save stands in this process's write order: an older
     /// snapshot that reaches the disk after a newer one is skipped.
     pub ticket: projects::Ticket,
+    /// Snapshots share the unchanged document tables; encoded only by the save worker.
+    history: SavedHistory,
+
+}
+
+const HISTORY_FILE:&str="project.history.json";
+const HISTORY_LIMIT:usize=24*1024*1024;
+const HISTORY_STEPS:usize=64;
+type Snapshot=(Document<Model>,Document<Model>,String,Selection,Selection);
+#[derive(Clone,Debug)]
+struct SavedHistory { steps:Vec<Snapshot>,cursor:usize }
+#[derive(Serialize,Deserialize)]
+struct DiskStep { before:String,after:String,label:String,selection_before:Vec<String>,selection_after:Vec<String> }
+#[derive(Serialize,Deserialize)]
+struct DiskHistory { version:u32,anchor:String,cursor:usize,steps:Vec<DiskStep> }
+fn history_anchor(document:&Document<Model>)->String {
+    format!("{:x}",Sha256::digest(concat_doc::file::write(document).as_bytes()))
+}
+impl SavedHistory {
+    fn capture(h:&History<Model,Command,Selection,GestureKey>)->Self {
+        let make=|s:&concat_doc::history::Step<Model,Command,Selection,GestureKey>|
+            (s.before().clone(),s.after().clone(),s.label().to_owned(),s.selection_before().clone(),s.selection_after().clone());
+        let undo:Vec<_>=h.undo_steps().take(HISTORY_STEPS).map(make).collect();
+        let redo:Vec<_>=h.redo_steps().take(HISTORY_STEPS-undo.len()).map(make).collect();
+        let cursor=undo.len();
+        Self{steps:undo.into_iter().rev().chain(redo).collect(),cursor}
+    }
+    fn encode(&self,document:&Document<Model>)->Vec<u8>{
+        // Serialize newest undo steps first, then redo steps in order. Keep a contiguous window.
+        let mut undo=Vec::new();let mut redo=Vec::new();let mut bytes=0usize;
+        let mut encode=|step:&Snapshot|->Option<DiskStep>{
+            let (before,after,label,a,b)=step;
+            let step=DiskStep{before:concat_doc::file::write(before),after:concat_doc::file::write(after),label:label.clone(),
+                selection_before:a.iter().map(ToString::to_string).collect(),selection_after:b.iter().map(ToString::to_string).collect()};
+            let size=serde_json::to_vec(&step).ok()?.len()+1;
+            if bytes.saturating_add(size)>HISTORY_LIMIT-4096{return None;}
+            bytes+=size;Some(step)
+        };
+        for step in self.steps[..self.cursor].iter().rev(){match encode(step){Some(s)=>undo.push(s),None=>break}}
+        for step in &self.steps[self.cursor..]{match encode(step){Some(s)=>redo.push(s),None=>break}}
+        let cursor=undo.len();
+        serde_json::to_vec(&DiskHistory{version:1,anchor:history_anchor(document),cursor,steps:undo.into_iter().rev().chain(redo).collect()}).unwrap_or_default()
+    }
+}
+fn load_history(root:&Path,history:&mut History<Model,Command,Selection,GestureKey>)->Result<(),String>{
+    let path=root.join(HISTORY_FILE);
+    let meta=match std::fs::metadata(&path){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.to_string())};
+    if meta.len()>HISTORY_LIMIT as u64{return Err("Saved history too large".into());}
+    let bytes=std::fs::read(path).map_err(|e|e.to_string())?;
+    let file:DiskHistory=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    if file.version!=1||file.steps.len()>HISTORY_STEPS||file.cursor>file.steps.len()||file.anchor!=history_anchor(history.current()){
+        return Err("Saved history does not match the project".into());
+    }
+    let parse=|s:&str|->Result<Document<Model>,String>{
+        let opened=concat_doc::file::read(s.as_bytes()).map_err(|e|e.to_string())?;
+        if !opened.notes.is_empty(){return Err("History snapshot needs repair".into());}
+        Ok(opened.document)
+    };
+    let mut steps=Vec::new();
+    for step in file.steps {
+        let before=parse(&step.before)?;let after=parse(&step.after)?;
+        let a=step.selection_before.iter().filter_map(|s|s.parse::<ItemId>().ok()).filter(|id|before.items.contains(*id)).collect();
+        let b=step.selection_after.iter().filter_map(|s|s.parse::<ItemId>().ok()).filter(|id|after.items.contains(*id)).collect();
+        steps.push((before,after,step.label,a,b));
+    }
+    if !history.restore_steps(steps,file.cursor,ORIGIN){return Err("History sequence invalid".into());}
+    Ok(())
 }
 
 /// One open project: its folder, its settings, its document and its undo
@@ -196,10 +266,14 @@ impl Session {
             }
         }
         let (document, upgraded) = upgrade_links(document);
+        let mut history=History::new(document,Budget::default());
+        if notes.is_empty() && upgraded.is_empty() {
+            if let Err(error)=load_history(root,&mut history){log::warn!("project: saved history ignored: {error}");}
+        }
         Ok(Session {
             path: path.to_owned(),
             settings,
-            history: History::new(document, Budget::default()),
+            history,
             notes,
             imported,
             upgraded,
@@ -391,6 +465,7 @@ impl Session {
             frame: self.frame(),
             document: self.document(),
             ticket: projects::ticket(),
+            history:SavedHistory::capture(&self.history),
         }
     }
 
@@ -418,13 +493,15 @@ impl Session {
 /// through [`concat_doc::save::save_document`], then the manifest. A
 /// snapshot older than one already written is skipped.
 pub fn write_save(pending: &PendingSave) -> Result<(), String> {
-    projects::save_document_ordered(
+    let encoded=pending.history.encode(&pending.document);
+    projects::save_document_ordered_with_history(
         &pending.folder,
         &document_path(&pending.folder),
         &pending.name,
         &pending.frame,
         &pending.document,
         pending.ticket,
+        Some(&encoded),
     )
     .map(|_| ())
 }
@@ -692,10 +769,27 @@ mod tests {
         assert_eq!(reopened.name(), "Renamed", "the manifest took the new name");
         assert!(reopened.notes().is_empty());
         assert!(reopened.document().same_content(&session.document()));
-        assert!(
-            !reopened.can_undo(),
-            "history is the session's, not the file's"
-        );
+        assert!(reopened.can_undo(), "saved history is restored");
+    }
+
+    #[test]
+    fn mobile_saved_history_reopen_and_invalid_archive_v038(){
+        let scratch=tempfile::tempdir().unwrap();let info=made(scratch.path());
+        let mut session=Session::open_info(&info).unwrap();
+        session.apply(&Command::AddTrack{bottom:true}).unwrap();
+        session.apply(&Command::AddTrack{bottom:false}).unwrap();
+        let final_doc=session.document();session.undo().unwrap();
+        let before=session.document();session.save(None).unwrap();drop(session);
+        let mut reopened=Session::open_info(&info).unwrap();
+        assert!(reopened.can_undo()&&reopened.can_redo());
+        assert!(reopened.document().same_content(&before));
+        reopened.redo().unwrap();assert!(reopened.document().same_content(&final_doc));
+        reopened.undo().unwrap();reopened.apply(&Command::AddTrack{bottom:false}).unwrap();
+        assert!(!reopened.can_redo());reopened.save(None).unwrap();
+        let expected=reopened.document();drop(reopened);
+        std::fs::write(Path::new(&info.path).join(HISTORY_FILE),b"corrupt").unwrap();
+        let repaired=Session::open_info(&info).unwrap();
+        assert!(repaired.document().same_content(&expected));assert!(!repaired.can_undo());
     }
 
     #[test]

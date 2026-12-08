@@ -1373,6 +1373,7 @@ name = "concat-mobile"
 version = "0.2.13"
 dependencies = [
  "android_logger",
+ "base64 0.22.1",
  "concat-api",
  "concat-core",
  "concat-doc",
@@ -1380,6 +1381,7 @@ dependencies = [
  "concat-host",
  "concat-media",
  "concat-speech",
+ "concat-text",
  "jni-sys 0.3.1",
  "log",
  "ndk",

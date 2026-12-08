@@ -9,6 +9,10 @@ import app.concat.editor.R
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
@@ -23,6 +27,7 @@ import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.PanelLabel
 import app.concat.editor.ui.components.ToolPanel
 import app.concat.editor.ui.components.ValueSlider
+import app.concat.editor.ui.components.timeRail
 import app.concat.editor.ui.theme.Spacing
 import org.json.JSONObject
 
@@ -113,12 +118,14 @@ private fun shapeLabel(shape: String?): String = when (shape) {
  */
 @Composable
 fun MaskPanel(clip: Clip, onApply: (JSONObject) -> Unit, onClose: () -> Unit) {
-    val first = clip.masks.firstOrNull()
+    val ordinary=clip.masks.filterNot{app.concat.editor.isLayoutMask(it)}
+    val special=clip.masks.filter{app.concat.editor.isLayoutMask(it)}
+    val first = ordinary.firstOrNull()
     var shape by remember(clip.id) { mutableStateOf(first?.optJSONObject("source")?.optString("shape")?.ifEmpty { null }) }
     var feather by remember(clip.id) { mutableFloatStateOf(first.number("feather", 0.0).toFloat()) }
     var invert by remember(clip.id) { mutableStateOf(first?.optBoolean("invert") ?: false) }
     fun send() {
-        val rest = clip.masks.drop(1)
+        val rest = ordinary.drop(1)
         val masks = org.json.JSONArray()
         val chosen = shape
         if (chosen != null) {
@@ -131,6 +138,7 @@ fun MaskPanel(clip: Clip, onApply: (JSONObject) -> Unit, onClose: () -> Unit) {
             masks.put(mask)
         }
         rest.forEach { masks.put(it) }
+        special.forEach { masks.put(it) }
         onApply(JSONObject().put("masks", masks))
     }
     ToolPanel(stringResource(R.string.mask_title), onClose = onClose, onConfirm = onClose) {
@@ -192,56 +200,72 @@ private fun moveLabel(kind: String?): String = when (kind) {
  * animation off.
  */
 @Composable
-fun AnimationPanel(clip: Clip, onApply: (JSONObject) -> Unit, onClose: () -> Unit) {
-    var phase by remember(clip.id) { mutableStateOf(Phase.Enter) }
-    // Per phase: the move's name (null for none) and its seconds.
-    val motion = clip.motion
-    val kinds = remember(clip.id) {
-        Phase.entries.associateWith { motion?.optJSONObject(it.field)?.optString("kind")?.ifEmpty { null } }.toMutableMap()
+fun AnimationPanel(clip: Clip, onApply: (JSONObject) -> Unit, onWave: (JSONObject,Boolean)->Unit, onClose: () -> Unit) {
+    var draft by remember(clip.id){mutableStateOf(clip.motion)}
+    var wave by remember(clip.id){mutableStateOf(clipWave(clip))}
+    val saved=clipWave(clip)
+    androidx.compose.runtime.LaunchedEffect(saved?.toString()){wave=saved}
+    androidx.compose.runtime.LaunchedEffect(clip.motion?.toString()){draft=clip.motion}
+    ToolPanel(stringResource(R.string.phoneClipLook_animation), onClose=onClose,onConfirm=onClose,scroll=false) {
+        MotionControls(draft,clip.duration,{draft=it}, {next->
+            onApply(JSONObject().put("motion",if(listOf("in","out","loop").all{next.isNull(it)})JSONObject.NULL else next))
+        },wave=if(clip.kind!=app.concat.editor.api.ClipKind.Audio) {
+            {WaveControls(wave,clip.kind==app.concat.editor.api.ClipKind.Text){next,commit->wave=next;onWave(next,commit)}}
+        }else null)
     }
-    val seconds = remember(clip.id) {
-        Phase.entries.associateWith { (motion?.optJSONObject(it.field)).number("seconds", if (it == Phase.Loop) 1.0 else 0.5).toFloat() }.toMutableMap()
+}
+
+@Composable
+internal fun MotionControls(motion:JSONObject?,duration:Double,onChange:(JSONObject)->Unit,onDone:((JSONObject)->Unit)?=null,wave:(@Composable ()->Unit)?=null,scrollBody:Boolean=true) {
+    var phase by remember { mutableStateOf(Phase.Enter) }
+    var waveTab by remember { mutableStateOf(false) }
+    var latest by remember { mutableStateOf(motion?:JSONObject()) }
+    androidx.compose.runtime.LaunchedEffect(motion?.toString()){latest=motion?:JSONObject()}
+    val current=latest.optJSONObject(phase.field)
+    val shown=current?.optString("kind")?.ifEmpty{null}
+    val rail=timeRail(phase==Phase.Loop)
+    // One tick is 1/705600000 s; the engine bounds signed 64-bit ticks.
+    // Loop rendering has a real minimum of .05 s.
+    val min=if(phase==Phase.Loop)0.05f else (1.0/705600000.0).toFloat()
+    val max=13_071_000_000f
+    val length=current.number("seconds",if(phase==Phase.Loop)1.0 else 0.5).toFloat().coerceIn(min,max)
+    fun update(next:JSONObject,commit:Boolean) {
+        latest=next;onChange(next)
+        if(commit)onDone?.invoke(next)
     }
-    var shown by remember(clip.id) { mutableStateOf(kinds[Phase.Enter]) }
-    var length by remember(clip.id) { mutableFloatStateOf(seconds.getValue(Phase.Enter)) }
-    fun send() {
-        kinds[phase] = shown
-        seconds[phase] = length
-        val out = JSONObject()
-        for (each in Phase.entries) {
-            val kind = kinds[each] ?: continue
-            val move = JSONObject().put("kind", kind).put("seconds", seconds.getValue(each).toDouble())
-            if (each == Phase.Loop) move.put("amount", motion?.optJSONObject("loop").number("amount", 1.0))
-            out.put(each.field, move)
-        }
-        onApply(JSONObject().put("motion", if (out.length() == 0) JSONObject.NULL else out))
+    fun changeMove(kind:String?,seconds:Double,commit:Boolean) {
+        val next=JSONObject(latest.toString())
+        val move=JSONObject(next.optJSONObject(phase.field)?.toString()?:"{}")
+        next.put(phase.field,if(kind==null)JSONObject.NULL else move.put("kind",kind).put("seconds",seconds))
+        update(next,commit)
     }
-    // An entrance and an exit share the clip; each may take up to half of it.
-    val most = if (phase == Phase.Loop) 4f else (clip.duration / 2).coerceIn(0.1, 3.0).toFloat()
-    ToolPanel(stringResource(R.string.phoneClipLook_animation), onClose = onClose, onConfirm = onClose) {
-        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-            for (each in Phase.entries) {
-                ChoiceChip(stringResource(each.title) + if (kinds[each] != null) " •" else "", phase == each, onClick = {
-                    phase = each
-                    shown = kinds[each]
-                    length = seconds.getValue(each)
-                })
-            }
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(Spacing.xs)){
+        for(each in Phase.entries) ChoiceChip(stringResource(each.title)+if(latest.optJSONObject(each.field)!=null)" •" else "",!waveTab&&phase==each,{phase=each;waveTab=false})
+        if(wave!=null)ChoiceChip("Wave",waveTab,{waveTab=true})
+    }
+    val content: @Composable ()->Unit = {
+    if(waveTab && wave!=null) wave() else {
+    PanelLabel(stringResource(if(phase==Phase.Loop)R.string.phoneClipLook_allAlong else if(phase==Phase.Enter)R.string.phoneClipLook_comesOn else R.string.phoneClipLook_goesOff))
+    Chips(listOf<String?>(null)+if(phase==Phase.Loop)LOOPS else ENTRANCES,shown,{moveLabel(it)}){kind->
+        val default=if(kind=="zoom-in")0.05 else if(phase==Phase.Loop)1.0 else 0.25
+        changeMove(kind,(if(shown==null)default else length.toDouble()).coerceIn(min.toDouble(),max.toDouble()),true)
+    }
+    if(shown!=null) {
+        ValueSlider(stringResource(if(phase==Phase.Loop)R.string.phoneClipLook_oneLap else R.string.motion_length),length,rail.range,
+            {if(it<.01f) "${it}s" else "%.3fs".format(it)},onChange={changeMove(shown,it.toDouble(),false)},rail=rail,numericRange=min..max,onDone={onDone?.invoke(latest)})
+        if(phase==Phase.Loop) {
+            val amount=current.number("amount",1.0).toFloat().coerceIn(0f,2f)
+            ValueSlider("Amount",amount,0f..2f,{"%.2f".format(it)},onChange={
+                val next=JSONObject(latest.toString())
+                next.optJSONObject(phase.field)?.put("amount",it.toDouble())
+                update(next,false)
+            },onDone={onDone?.invoke(latest)})
         }
-        PanelLabel(stringResource(if (phase == Phase.Loop) R.string.phoneClipLook_allAlong else if (phase == Phase.Enter) R.string.phoneClipLook_comesOn else R.string.phoneClipLook_goesOff))
-        Chips(listOf<String?>(null) + if (phase == Phase.Loop) LOOPS else ENTRANCES, shown, { moveLabel(it) }) {
-            shown = it
-            send()
-        }
-        if (shown != null) {
-            ValueSlider(
-                stringResource(if (phase == Phase.Loop) R.string.phoneClipLook_oneLap else R.string.motion_length),
-                length.coerceAtMost(most),
-                0.1f..most,
-                { "%.1fs".format(it) },
-                onChange = { length = it },
-                onDone = ::send,
-            )
-        }
+    }
+    }
+    }
+    androidx.compose.runtime.key(waveTab,phase) {
+        Column(if(scrollBody)Modifier.fillMaxWidth().heightIn(max=320.dp).verticalScroll(rememberScrollState()) else Modifier.fillMaxWidth(),
+            verticalArrangement=Arrangement.spacedBy(Spacing.xs)) {content()}
     }
 }

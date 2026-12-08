@@ -586,6 +586,13 @@ pub fn save_document_ordered(
     document: &concat_doc::Document<concat_doc::model::Model>,
     ticket: Ticket,
 ) -> Result<Saved, String> {
+    save_document_ordered_with_history(root,document_file,name,frame,document,ticket,None)
+}
+
+pub(crate) fn save_document_ordered_with_history(
+    root:&Path,document_file:&Path,name:&str,frame:&concat_doc::model::Frame,
+    document:&concat_doc::Document<concat_doc::model::Model>,ticket:Ticket,history:Option<&[u8]>
+)->Result<Saved,String>{
     std::fs::create_dir_all(root)
         .map_err(|error| format!("could not create {}: {error}", root.display()))?;
     let state = write_state(&project_key(root));
@@ -620,6 +627,19 @@ pub fn save_document_ordered(
         write_manifest(root, &encoded)?;
     }
     state.written.store(ticket.0, Ordering::Release);
+    if let Some(encoded)=history {
+        // Use the same per-project write lock and ticket as the main document.
+        // A crash between writes leaves an unmatched archive, never a bad document.
+        let result=(||{
+            let mut temporary=Temporary::open(root,"project.history.json")?;
+            temporary.write(encoded)?;
+            temporary.commit(&root.join("project.history.json"))
+        })();
+        if let Err(error)=result {
+            log::warn!("project saved, but history save failed: {error}");
+            let _=std::fs::remove_file(root.join("project.history.json"));
+        }
+    }
     Ok(Saved::Written)
 }
 

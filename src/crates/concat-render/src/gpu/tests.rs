@@ -3169,3 +3169,53 @@ fn windows_rungs_ask_dx12_alone() {
         ]
     );
 }
+
+/// A transparent title-like strip uses the same shader as a media layer.
+/// At one quarter wavelength the crest moves down, at three quarters up.
+#[test]
+fn wave_vertical_horizontal_and_clip_time_v035() {
+    let Some(mut gpu) = gpu() else { return };
+    let pkg=concat_effects::Catalogue::builtin().get("concat.wave").expect("wave");
+    let side=128u32;
+    let mut strip=Frame::transparent(side,side);
+    for y in 60..68 {
+        for x in 0..side { strip.set_pixel(x,y,[255,255,255,255]); }
+    }
+    let pass=|direction:f64,amplitude:f64| {
+        pkg.pass(&BTreeMap::from([
+            ("direction".to_string(),direction),
+            ("amplitude".to_string(),amplitude),
+            ("wavelength".to_string(),100.0),
+            ("period".to_string(),1.0),
+            ("edge".to_string(),1.0),
+        ]),None).expect("wave shader")
+    };
+    let mut art=layer(strip.clone());
+    art.effects=vec![pass(0.0,10.0)];
+    art.clip_start=concat_core::time::Rational::new(3,1);
+    let mut p=plan(side,side,vec![art]);
+    p.canvas=[0,0,0,0];
+    p.time=concat_core::time::Rational::new(3,1);
+    let first=gpu.render(&p);
+    let alpha=|f:&Frame,x,y|f.pixel(x,y).unwrap()[3];
+    assert!(alpha(&first,32,76)>200, "vertical crest must move down");
+    assert!(alpha(&first,96,51)>200, "vertical trough must move up");
+    assert!(alpha(&first,32,64)<20, "no unmoved duplicate");
+    p.time=concat_core::time::Rational::new(7,2);
+    let second=gpu.render(&p);
+    assert!(alpha(&second,32,51)>200,"half period reverses direction");
+    p.time=concat_core::time::Rational::new(4,1);
+    let repeat=gpu.render(&p);
+    assert_eq!(first.pixels(),repeat.pixels(),"one period repeats exactly");
+    let mut vert=Frame::transparent(side,side);
+    for y in 0..side { for x in 60..68 {vert.set_pixel(x,y,[255,255,255,255]);} }
+    p.layers[0].source=Some(Arc::new(vert));
+    p.layers[0].effects=vec![pass(1.0,10.0)];
+    p.time=concat_core::time::Rational::new(3,1);
+    let sideways=gpu.render(&p);
+    assert!(alpha(&sideways,76,32)>200,"horizontal crest moves right");
+    assert!(alpha(&sideways,51,96)>200,"horizontal trough moves left");
+    p.layers[0].effects=vec![pass(1.0,0.0)];
+    let zero=gpu.render(&p);
+    assert!(alpha(&zero,64,32)>200 && alpha(&zero,76,32)<20,"zero amplitude is identity");
+}

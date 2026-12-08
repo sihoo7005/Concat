@@ -1990,7 +1990,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::MoveClips { .. } => "Move",
         Command::MoveClipsToNewTrack { .. } => "Move to a new lane",
         Command::TrimClip { .. } => "Trim",
-        Command::SplitClips { .. } => "Split",
+        Command::SplitClips { .. } | Command::SplitTextClip { .. } => "Split",
         Command::DuplicateClips { .. } => "Duplicate",
         Command::ReplaceClipMedia { .. } => "Replace clip's file",
         Command::SetClipEnhanced { on: true, .. } => "Enhance on",
@@ -2025,6 +2025,17 @@ fn command_kind(command: &Command) -> &'static str {
                 "Hide track"
             }
         }
+        Command::SetTrackFlag { flag: LaneFlag::Locked, value, .. } => if *value { "Lock track" } else { "Unlock track" },
+        Command::RenameTrack { .. } => "Rename track",
+        Command::SetRippleMode { .. } => "Ripple mode",
+        Command::SetRippleGroup { .. } | Command::RenameRippleGroup { .. } => "Ripple group",
+        Command::GroupRippleDelete { .. } => "Ripple delete",
+        Command::GroupRippleMove { .. } => "Ripple move",
+        Command::GroupRippleSpeed { .. } => "Ripple speed",
+        Command::GroupRippleTrim { .. } => "Ripple trim",
+        Command::GroupRippleInsert { .. } => "Ripple insert",
+        Command::ReorderTrack { .. } => "Reorder track",
+        Command::DuplicateTrack { .. } => "Duplicate track",
         Command::SetTrackFlag { value, .. } => {
             if *value {
                 "Mute track"

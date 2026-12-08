@@ -175,3 +175,23 @@ fn a_close_without_saving_drops_the_edit_and_lets_the_folder_go() {
     answered(api.dispatch(Request::ProjectOpen { path: path.clone() }));
     assert_eq!(tracks_open(&mut api, &path), before);
 }
+
+#[test]
+fn mobile_new_title_draft_v033() {
+    let (mut api, scratch) = scratch_api();
+    let path = new_project(&mut api, &scratch, "Draft");
+    let before = api.session(&path).unwrap().document();
+    let draft = serde_json::json!({
+        "op":"addStyledTextClip","fonts":[],
+        "add":{"op":"addTextClip","start":0.137,"above":true,"style":{"content":"Draft","fontSize":0.07,"fontWeight":600}},
+        "scale":1.0,"offsetX":0.0,"offsetY":0.0
+    });
+    let (clips, created) = api.draft_pictures(&path, draft.clone()).expect("draft can be drawn");
+    let (start, end) = created.expect("draft title span");
+    assert!(end > start && (start - 0.137).abs() < 0.001);
+    assert!(clips.iter().any(|c| !c.hidden && (c.start-start).abs()<0.001 && c.duration>0.0));
+    assert_eq!(before.tables(), api.session(&path).unwrap().document().tables());
+    let saved = api.commit_text_draft(&path,draft).expect("save");
+    assert!(saved.created_id.is_some());
+    assert_eq!(api.session(&path).unwrap().document().items.iter().count(),1);
+}

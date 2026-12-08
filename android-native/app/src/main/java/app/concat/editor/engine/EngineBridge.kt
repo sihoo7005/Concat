@@ -35,6 +35,8 @@ interface EngineBridge {
 }
 
 /** One project's picture and sound. */
+data class PreviewMetrics(val renderer:String,val fps:Double,val decodeMs:Double,val drawMs:Double,val lateFrames:Long,val fallbacks:Long,val frames:Long)
+
 interface PreviewBridge {
     /** Draws on [surface]; `mode` is "vulkan", "gl" or "cpu". */
     fun attachSurface(surface: Surface, width: Int, height: Int, mode: String)
@@ -59,6 +61,10 @@ interface PreviewBridge {
      * phone's graphics failed under it; the editor says so.
      */
     fun slower(): Boolean = false
+    fun metrics(): PreviewMetrics? = null
+    fun setPreviewFps(fps: Int) {}
+    fun setProxyPolicy(policy: Int) {}
+    fun showTextDraft(command: String) {}
 }
 
 /** Why a release build has no engine: it shows this rather than run on the stand-in. */

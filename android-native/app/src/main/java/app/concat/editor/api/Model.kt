@@ -87,7 +87,9 @@ data class MediaItem(
 )
 
 /** One lane; [captions] is a caption lane's shared look (`{style, offsetY}`), none for any other. */
-data class Track(val id: String, val visible: Boolean, val muted: Boolean, val captions: JSONObject? = null)
+data class Track(val id: String, val visible: Boolean, val muted: Boolean, val captions: JSONObject? = null, val name: String = "", val locked: Boolean = false, val rippleGroup:String="")
+
+data class ClipKey(val at:Double,val value:Double,val ease:List<Double>)
 
 data class Clip(
     val id: String,
@@ -114,6 +116,8 @@ data class Clip(
     val offsetY: Double = 0.0,
     /** Clockwise degrees about the picture's centre. */
     val rotation: Double = 0.0,
+    val stretchX: Double = 1.0,
+    val stretchY: Double = 1.0,
     val opacity: Double = 1.0,
     val muted: Boolean = false,
     val flipH: Boolean = false,
@@ -121,17 +125,44 @@ data class Clip(
     val fadeOut: Double = 0.0,
     /** The instants keyed, `0..=1` into the clip, of each property that has keys. */
     val keys: Map<String, List<Double>> = emptyMap(),
+    val keyValues: Map<String,List<ClipKey>> = emptyMap(),
     /** The crop (`left`, `top`, `right`, `bottom`, each `0..1` cut off), or none. */
     val crop: JSONObject? = null,
     /** The masks, top first, as the document holds them. */
     val masks: List<JSONObject> = emptyList(),
     /** The entrance (`in`), exit (`out`) and loop (`loop`), or none. */
     val motion: JSONObject? = null,
+    val sourceTimeMap: JSONArray? = null,
 ) {
     val end get() = start + duration
 
     /** Whether the preview can move it about: a title, a picture, a layer over the main track. */
     val placeable get() = kind == ClipKind.Text || kind == ClipKind.Shape || kind == ClipKind.Image || kind == ClipKind.Video || kind == ClipKind.Other
+
+    fun keyProperties(): Map<String,Double> = buildMap {
+        if(placeable) {
+            put("scale",scale);put("offsetX",offsetX);put("offsetY",offsetY);put("rotation",rotation)
+            put("stretchX",stretchX);put("stretchY",stretchY);put("opacity",opacity)
+        }
+        if(kind.hasSound) put("volume",volume)
+    }
+    fun atFraction(position: Double): Double = ((position-start)/duration.coerceAtLeast(1e-6)).coerceIn(0.0,1.0)
+    fun evaluated(property:String,at:Double,base:Double): Double {
+        val ks=keyValues[property].orEmpty()
+        if(ks.isEmpty()) return base
+        if(at<=ks.first().at) return ks.first().value
+        if(at>=ks.last().at) return ks.last().value
+        val i=ks.indexOfFirst{it.at>=at}
+        val a=ks[i-1];val b=ks[i]
+        val f=((at-a.at)/(b.at-a.at)).coerceIn(0.0,1.0)
+        val e=b.ease
+        if(e.size!=4) return a.value+(b.value-a.value)*f
+        fun bezier(t:Double,x1:Double,x2:Double):Double {val u=1-t;return 3*u*u*t*x1+3*u*t*t*x2+t*t*t}
+        var lo=0.0;var hi=1.0
+        repeat(24) {val m=(lo+hi)/2;if(bezier(m,e[0],e[2])<f)lo=m else hi=m}
+        val t=bezier((lo+hi)/2,e[1],e[3])
+        return a.value+(b.value-a.value)*t
+    }
 
     /** Whether any property is keyed within half a frame of [at] (0..1 into the clip). */
     fun keyedAt(at: Double, tolerance: Double): Boolean = keys.values.any { list -> list.any { kotlin.math.abs(it - at) <= tolerance } }
@@ -155,6 +186,8 @@ data class ProjectView(
     val timelineId: String = "",
     /** The cover as the document holds it (`{"kind":"frame","time":s}` or `{"kind":"picture","path":..}`), or none. */
     val cover: JSONObject? = null,
+    val fontFamilies: List<String> = emptyList(),
+    val rippleMode:Boolean=false,
 ) {
     val fps: Double get() = rateNum.toDouble() / rateDen.coerceAtLeast(1)
     val duration: Double get() = clips.maxOfOrNull { it.end } ?: 0.0
@@ -186,6 +219,7 @@ data class ProjectView(
                 rateNum = video?.optLong("rateNum") ?: settings.optLong("rateNum", 30),
                 rateDen = (video?.optLong("rateDen") ?: settings.optLong("rateDen", 1)).coerceAtLeast(1),
                 cover = project.optJSONObject("cover"),
+                fontFamilies = project.optJSONArray("fontFamilies")?.let { a -> (0 until a.length()).map { a.getString(it) }.distinct() } ?: emptyList(),
                 canUndo = json.optBoolean("canUndo"),
                 canRedo = json.optBoolean("canRedo"),
                 media = (project.optJSONArray("media") ?: JSONArray()).objects().map {
@@ -200,7 +234,7 @@ data class ProjectView(
                     )
                 },
                 tracks = (timeline.optJSONArray("tracks") ?: JSONArray()).objects().map {
-                    Track(it.optString("id"), it.optBoolean("visible", true), it.optBoolean("muted"), it.optJSONObject("captions"))
+                    Track(it.optString("id"), it.optBoolean("visible", true), it.optBoolean("muted"), it.optJSONObject("captions"), it.optString("name"), it.optBoolean("locked"),it.optString("rippleGroup"))
                 },
                 clips = (timeline.optJSONArray("clips") ?: JSONArray()).objects().map {
                     Clip(
@@ -224,6 +258,7 @@ data class ProjectView(
                         sourceStart = it.optDouble("sourceStart", 0.0),
                         volume = it.optDouble("volume", 1.0),
                         speed = it.optDouble("speed", 1.0),
+                        sourceTimeMap = it.optJSONArray("sourceTimeMap"),
                         text = it.optJSONObject("text"),
                         videoEffects = AppliedEffect.list(it.optJSONArray("videoEffects")),
                         filters = AppliedEffect.list(it.optJSONArray("filters")),
@@ -231,12 +266,15 @@ data class ProjectView(
                         offsetX = it.optDouble("offsetX", 0.0).takeIf { v -> !v.isNaN() } ?: 0.0,
                         offsetY = it.optDouble("offsetY", 0.0).takeIf { v -> !v.isNaN() } ?: 0.0,
                         rotation = it.optDouble("rotation", 0.0).takeIf { v -> !v.isNaN() } ?: 0.0,
+                        stretchX = it.optDouble("stretchX",1.0),
+                        stretchY = it.optDouble("stretchY",1.0),
                         opacity = it.optDouble("opacity", 1.0).takeIf { v -> !v.isNaN() } ?: 1.0,
                         muted = it.optBoolean("muted"),
                         flipH = it.optBoolean("flipH"),
                         fadeIn = it.optDouble("fadeIn", 0.0).takeIf { v -> !v.isNaN() } ?: 0.0,
                         fadeOut = it.optDouble("fadeOut", 0.0).takeIf { v -> !v.isNaN() } ?: 0.0,
                         keys = keysOf(it.optJSONArray("keys")),
+                        keyValues = keyValuesOf(it.optJSONArray("keys")),
                         crop = it.optJSONObject("crop"),
                         masks = it.optJSONArray("masks")?.let { list -> (0 until list.length()).mapNotNull { i -> list.optJSONObject(i) } }.orEmpty(),
                         motion = it.optJSONObject("motion"),
@@ -244,10 +282,15 @@ data class ProjectView(
                 }.sortedBy { it.start },
                 createdId = json.optString("createdId").ifEmpty { null },
                 timelineId = timeline.optString("id"),
+                rippleMode=timeline.optBoolean("rippleMode"),
             )
         }
 
         /** `[{"property": "scale", "at": 0.2, "value": 1.1, "ease": ...}]`: the instants each property is keyed at. */
+        private fun keyValuesOf(json: JSONArray?): Map<String,List<ClipKey>> =
+            json?.objects().orEmpty().filter { it.optDouble("at").isFinite() && it.optDouble("value").isFinite() }
+                .groupBy({it.optString("property")},{k -> ClipKey(k.getDouble("at"),k.getDouble("value"),k.optJSONArray("ease")?.let{a->(0 until a.length()).map{a.optDouble(it)}}?.takeIf{it.all(Double::isFinite)}?:listOf(0.0,0.0,1.0,1.0))})
+                .mapValues { (_,keys)->keys.sortedBy { it.at } }
         private fun keysOf(json: JSONArray?): Map<String, List<Double>> {
             if (json == null) return emptyMap()
             return json.objects().filter { !it.optDouble("at").isNaN() }

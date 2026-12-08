@@ -15,6 +15,7 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -161,7 +162,7 @@ fun Timeline(
     view: ProjectView,
     projectPath: String,
     media: MediaCache,
-    position: Double,
+    position: State<Double>,
     selected: String?,
     onScrub: (Double) -> Unit,
     onSelect: (String?) -> Unit,
@@ -171,6 +172,9 @@ fun Timeline(
     onTransition: (nextClipId: String) -> Unit,
     onMuteTrack: (trackId: String, muted: Boolean) -> Unit,
     onCover: () -> Unit,
+    onTrackMenu: (String) -> Unit = {},
+    onTrackAdd: () -> Unit = {},
+    onTrackReorder: (String,Int) -> Unit = { _,_ -> },
     modifier: Modifier = Modifier,
     cover: ImageBitmap? = null,
 ) {
@@ -179,6 +183,11 @@ fun Timeline(
     var fling by remember { mutableStateOf<Job?>(null) }
     /** Vertical scroll when the lanes overflow; null follows the main track. */
     var scrollY by remember { mutableStateOf<Float?>(null) }
+    var compactHeaders by remember { mutableStateOf(false) }
+    var headerDrag by remember { mutableStateOf<String?>(null) }
+    val trackMenu by rememberUpdatedState(onTrackMenu)
+    val trackAdd by rememberUpdatedState(onTrackAdd)
+    val trackReorder by rememberUpdatedState(onTrackReorder)
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     val measurer = rememberTextMeasurer()
@@ -189,7 +198,7 @@ fun Timeline(
         addMedia = stringResource(R.string.phoneTimeline_addMedia),
     )
     val currentView by rememberUpdatedState(view)
-    val currentPosition by rememberUpdatedState(position)
+    val currentPositionState by rememberUpdatedState(position)
     val currentSelected by rememberUpdatedState(selected)
     val scrub by rememberUpdatedState(onScrub)
     val choose by rememberUpdatedState(onSelect)
@@ -264,13 +273,66 @@ fun Timeline(
                     try {
                         val view = currentView
                         val scale = scaleNow()
-                        val playhead = currentPosition
+                        val playhead = currentPositionState.value.coerceIn(0.0,view.duration.coerceAtLeast(0.0))
                         val layout = layoutLanes(view, size.height.toFloat(), scrollY, this)
-                        val centre = size.width / 2f
+                        val headerWidth=(if(compactHeaders) 44.dp else 92.dp).toPx().coerceAtMost(size.width*0.35f)
+                        val centre = (size.width+headerWidth) / 2f
                         fun timeAt(x: Float) = playhead + (x - centre) / scale
                         fun xOf(t: Double) = centre + ((t - playhead) * scale).toFloat()
                         val downRowIndex = layout.rowAt(down.position.y)
                         val downRow = layout.rows.getOrNull(downRowIndex)
+                        if(down.position.x < headerWidth) {
+                            down.consume()
+                            if(down.position.y<RULER.toPx()) {
+                                if(down.position.x<headerWidth*0.56f) trackAdd() else compactHeaders=!compactHeaders
+                                return@awaitEachGesture
+                            }
+                            if(downRow!=null && down.position.y>=downRow.top && down.position.y<=downRow.bottom) {
+                                var released=false
+                                var movedEarly=false
+                                var lastY=down.position.y
+                                withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                    while(true) {
+                                        val event=awaitPointerEvent()
+                                        val change=event.changes.firstOrNull{it.id==down.id}
+                                        if(change==null || !change.pressed) { released=true;break }
+                                        lastY=change.position.y
+                                        change.consume()
+                                        if(abs(lastY-down.position.y)>viewConfiguration.touchSlop){movedEarly=true;break}
+                                    }
+                                }
+                                if(released) trackMenu(downRow.trackId)
+                                else if(movedEarly) {
+                                    val overflow=max(0f,layout.bottom-layout.top-(size.height-RULER.toPx()-16.dp.toPx()))
+                                    var offset=scrollY?:autoScroll(layout,size.height.toFloat(),this)
+                                    while(true) {
+                                        val event=awaitPointerEvent()
+                                        val change=event.changes.firstOrNull{it.id==down.id}?:break
+                                        if(!change.pressed) break
+                                        offset=(offset-(change.position.y-lastY)).coerceIn(0f,overflow)
+                                        lastY=change.position.y
+                                        scrollY=offset
+                                        change.consume()
+                                    }
+                                } else {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    headerDrag=downRow.trackId
+                                    try {
+                                        while(true) {
+                                            val event=awaitPointerEvent()
+                                            val change=event.changes.firstOrNull{it.id==down.id}?:break
+                                            if(!change.pressed) break
+                                            lastY=change.position.y
+                                            change.consume()
+                                        }
+                                        val target=layout.rows.getOrNull(layout.rowAt(lastY).coerceIn(0,layout.rows.lastIndex))
+                                        if(target!=null && target.trackId!=downRow.trackId) trackReorder(downRow.trackId,target.trackIndex)
+                                        else trackMenu(downRow.trackId)
+                                    } finally { headerDrag=null }
+                                }
+                            }
+                            return@awaitEachGesture
+                        }
                         val downTime = timeAt(down.position.x)
                         val hit = view.clips.firstOrNull {
                             it.trackId == downRow?.trackId && downTime >= it.start && downTime < it.end &&
@@ -279,7 +341,7 @@ fun Timeline(
 
                         // A handle of the selected clip: trim that end.
                         val chosen = view.clip(currentSelected)
-                        val edge = chosen?.let { clip ->
+                        val edge = chosen?.takeUnless{c->view.tracks.any{it.id==c.trackId&&it.locked}}?.let { clip ->
                             val row = layout.rows.getOrNull(layout.rowOfTrack(clip.trackId)) ?: return@let null
                             val inLane = down.position.y >= row.top - 6f && down.position.y <= row.bottom + 6f
                             val left = xOf(clip.start)
@@ -315,7 +377,7 @@ fun Timeline(
                                 lastSnap = snapped?.first
                                 delta = snapped?.let { (point, _) -> (point - if (edge == "start") chosen.start else chosen.end).coerceIn(low, high) } ?: raw
                                 drag = if (edge == "start") {
-                                    DragPreview(chosen.id, chosen.start + delta, chosen.duration - delta, row, snapped?.first)
+                                    DragPreview(chosen.id, if(view.rippleMode)chosen.start else chosen.start + delta, chosen.duration - delta, row, snapped?.first)
                                 } else {
                                     DragPreview(chosen.id, chosen.start, chosen.duration + delta, row, snapped?.first)
                                 }
@@ -362,7 +424,7 @@ fun Timeline(
                             return@awaitEachGesture
                         }
 
-                        if (outcome == Outcome.LongPress && hit != null) {
+                        if (outcome == Outcome.LongPress && hit != null && view.tracks.none{it.id==hit.trackId&&it.locked}) {
                             // Picked up: follow the finger, then drop.
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             choose(hit.id)
@@ -453,9 +515,11 @@ fun Timeline(
             },
     ) {
         val scale = if (pxPerSecond <= 0f) 64.dp.toPx() else pxPerSecond
-        val centre = size.width / 2f
+        val headerWidth=(if(compactHeaders) 44.dp else 92.dp).toPx().coerceAtMost(size.width*0.35f)
+        val centre = (size.width+headerWidth) / 2f
         val layout = layoutLanes(view, size.height, scrollY, this)
-        fun x(seconds: Double) = centre + ((seconds - position) * scale).toFloat()
+        val displayedPosition=position.value.coerceIn(0.0,view.duration.coerceAtLeast(0.0))
+        fun x(seconds: Double) = centre + ((seconds - displayedPosition) * scale).toFloat()
         // Read so a strip or an outline landing draws the timeline again.
         media.version
 
@@ -463,7 +527,7 @@ fun Timeline(
         val main = layout.main
         val moving = drag
 
-        clipRect(top = RULER.toPx()) {
+        clipRect(left=headerWidth, top = RULER.toPx()) {
             // Lanes, then their clips.
             for (row in layout.rows) {
                 drawRoundRect(
@@ -521,7 +585,35 @@ fun Timeline(
             }
         }
 
-        drawRuler(measurer, position, scale, centre)
+        clipRect(left=headerWidth) { drawRuler(measurer, displayedPosition, scale, centre) }
+        // Always above scrolling clips and aligned with the very same LaneLayout.
+        drawRect(ConcatColors.page,Offset.Zero,Size(headerWidth,size.height))
+        fun headerText(value:String,x:Float,y:Float,maxWidth:Float,sp:Float=10f) {
+            val laid=measurer.measure(value,TextStyle(color=ConcatColors.fg,fontSize=sp.sp,fontFamily=Inter),
+                maxLines=1,overflow=TextOverflow.Ellipsis,constraints=Constraints(maxWidth=maxWidth.toInt().coerceAtLeast(1)))
+            drawText(laid,topLeft=Offset(x,y-laid.size.height/2f))
+        }
+        headerText("+",5.dp.toPx(),RULER.toPx()/2,headerWidth*0.48f,15f)
+        headerText(if(compactHeaders)"›" else "‹",headerWidth*0.62f,RULER.toPx()/2,headerWidth*0.34f,16f)
+        clipRect(right=headerWidth,top=RULER.toPx()) {
+            for(row in layout.rows) {
+                val track=view.tracks.firstOrNull{it.id==row.trackId}?:continue
+                val kinds=view.clips.filter{it.trackId==track.id}.map{it.kind}.distinct()
+                val short=when { track.captions!=null || kinds==listOf(ClipKind.Text)->"T";kinds==listOf(ClipKind.Audio)->"A";kinds==listOf(ClipKind.Image)->"I";kinds==listOf(ClipKind.Video)->"V";else->"L" }
+                val fallback=when(short){"T"->"Text";"A"->"Audio";"I"->"Image";"V"->"Video";else->"Track"}
+                val label=if(compactHeaders)short else track.name.ifBlank{fallback}
+                drawRoundRect(if(headerDrag==track.id)ConcatColors.accent.copy(alpha=0.25f) else ConcatColors.well,
+                    Offset(2.dp.toPx(),row.top),Size((headerWidth-4.dp.toPx()).coerceAtLeast(1f),row.height),CornerRadius(4.dp.toPx()))
+                if(track.rippleGroup.isNotBlank()){
+                    val groupColors=listOf(androidx.compose.ui.graphics.Color(0xFF73C6B6),androidx.compose.ui.graphics.Color(0xFFE6B96E),androidx.compose.ui.graphics.Color(0xFFB0A0EA),androidx.compose.ui.graphics.Color(0xFF7BAEEB),androidx.compose.ui.graphics.Color(0xFFE994AD))
+                    val color=groupColors[Math.floorMod(track.rippleGroup.hashCode(),groupColors.size)]
+                    drawRect(color,Offset(2.dp.toPx(),row.top+3.dp.toPx()),Size(3.dp.toPx(),(row.height-6.dp.toPx()).coerceAtLeast(1f)))
+                }
+                headerText(label,7.dp.toPx(),row.centre,(headerWidth-26.dp.toPx()).coerceAtLeast(1f))
+                headerText(if(track.locked)"L" else if(!track.visible)"×" else if(track.muted)"M" else "⋮",headerWidth-17.dp.toPx(),row.centre,15.dp.toPx(),13f)
+            }
+        }
+        drawLine(ConcatColors.lineStrong,Offset(headerWidth,0f),Offset(headerWidth,size.height),strokeWidth=1.dp.toPx())
 
         // The playhead: a 2dp lime line with a knob that springs under a finger.
         val head = ConcatColors.accent
@@ -639,12 +731,12 @@ private fun trimRange(view: ProjectView, clip: Clip, edge: String): Pair<Double,
     val mediaLength = view.mediaOf(clip)?.duration
     return if (edge == "start") {
         val previousEnd = lane.filter { it.end <= clip.start + 1e-6 }.maxOfOrNull { it.end } ?: 0.0
-        var low = previousEnd - clip.start
+        var low = if(view.rippleMode) -86400.0 else previousEnd - clip.start
         if (footage) low = max(low, -clip.sourceStart / clip.speed.coerceAtLeast(1e-6))
         low to (clip.duration - MIN_LENGTH)
     } else {
         val nextStart = lane.filter { it.start >= clip.end - 1e-6 }.minOfOrNull { it.start }
-        var high = (nextStart ?: Double.MAX_VALUE) - clip.end
+        var high = if(view.rippleMode) 86400.0 else (nextStart ?: Double.MAX_VALUE) - clip.end
         if (footage && mediaLength != null) {
             high = min(high, (mediaLength - clip.sourceStart) / clip.speed.coerceAtLeast(1e-6) - clip.duration)
         }
@@ -742,6 +834,16 @@ private fun DrawScope.drawClip(
         }
     }
 
+    if(clip.keys.isNotEmpty()) {
+        val r=3.5.dp.toPx()
+        val cy=box.bottom-r-2.dp.toPx()
+        for(at in clip.keys.values.flatten().distinct().filter{it in 0.0..1.0}) {
+            val cx=(left+(right-left)*at.toFloat()).coerceIn(box.left+r, max(box.left+r,box.right-r))
+            val diamond=Path().apply { moveTo(cx,cy-r);lineTo(cx+r,cy);lineTo(cx,cy+r);lineTo(cx-r,cy);close() }
+            drawPath(diamond,Color.Black.copy(alpha=alpha),style=Stroke(2.dp.toPx()))
+            drawPath(diamond,Color.White.copy(alpha=alpha))
+        }
+    }
     val width = box.width
     val glyphSize = 14.dp.toPx()
     var labelLeft = box.left + 6.dp.toPx()

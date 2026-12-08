@@ -35,13 +35,19 @@ use concat_media::{ColorRange, EncodeOptions, Encoder, FrameSink, Priority, Rate
 /// The proxy's long side is the original's divided by this, and never
 /// shorter than [`SHORTEST_LONG_SIDE`].
 const DIVISOR: u32 = 4;
+#[cfg(not(target_os = "android"))]
 const SHORTEST_LONG_SIDE: u32 = 960;
+#[cfg(target_os = "android")]
+const SHORTEST_LONG_SIDE: u32 = 720;
 
 /// What a proxy is written as, in its name: a copy written to another
 /// recipe is another copy. Bumped when the recipe changes, so the copies
 /// an earlier build wrote - a keyframe every two seconds, before this -
 /// are written again and the old ones swept.
+#[cfg(not(target_os = "android"))]
 const RECIPE: &str = "intra-1";
+#[cfg(target_os = "android")]
+const RECIPE: &str = "intra-mobile-720-1";
 
 /// Whether a `width` by `height` file is worth a proxy: every video with
 /// a picture. The seek a proxy saves costs as much on an HD file as on a

@@ -50,6 +50,9 @@ class ConcatApi(val engine: EngineBridge) {
 
     private suspend fun view(request: JSONObject) = ProjectView.from(request(request) as JSONObject)
 
+    suspend fun fontFamilies(path: String): List<String> = (request(method("fonts.list").put("path",path)) as JSONArray).let { a -> (0 until a.length()).map { a.getString(it) } }
+    suspend fun inspectFont(file: String): List<String> = (request(method("fonts.inspect").put("file",file)) as JSONArray).let { a -> (0 until a.length()).map { a.getString(it) } }
+
     suspend fun listProjects(): List<ProjectInfo> =
         (request(method("project.list")) as? JSONArray)?.objects()?.map(ProjectInfo::from) ?: emptyList()
 
@@ -116,6 +119,9 @@ class ConcatApi(val engine: EngineBridge) {
         method("preview.frame").put("path", path).put("time", time).put("output", output).put("width", width).put("height", height),
     )
 
+    suspend fun textSample(path:String,style:JSONObject):ByteArray =
+        decodePicture(request(method("text.sample").put("path",path).put("style",style)) as JSONObject)
+
     private fun decodePicture(reply: JSONObject): ByteArray {
         val text = reply.optString("png").ifEmpty { reply.optString("pngBase64") }
         if (text.isEmpty()) throw ApiException("failed", "no picture in the reply")
@@ -128,6 +134,9 @@ class ConcatApi(val engine: EngineBridge) {
 
     suspend fun apply(path: String, command: JSONObject) =
         view(method("edit.apply").put("path", path).put("command", command))
+
+    suspend fun commitTextDraft(path: String, command: JSONObject) =
+        view(method("text.commitDraft").put("path",path).put("command",command))
 
     /** Starts an export; the job's name. */
     /** [fps] null renders at the timeline's own rate. */
@@ -194,9 +203,10 @@ class ConcatApi(val engine: EngineBridge) {
     // -- captions --
 
     /** Starts hearing [clipId]; the job's name. Its words come in `captions.done`. */
-    suspend fun captionsTranscribe(path: String, clipId: String, model: String, language: String?): String {
+    suspend fun captionsTranscribe(path: String, clipId: String, model: String, language: String?, start: Double? = null, end: Double? = null): String {
         val request = method("captions.transcribe").put("path", path).put("clipId", clipId).put("model", model)
         if (!language.isNullOrBlank()) request.put("language", language)
+        if (start != null && end != null) request.put("start",start).put("end",end)
         return (request(request) as JSONObject).getString("job")
     }
 
@@ -269,9 +279,9 @@ object Commands {
     fun addClip(mediaId: String, trackId: String, start: Double, ripple: Boolean) =
         op("addClip").put("mediaId", mediaId).put("trackId", trackId).put("start", start).put("ripple", ripple)
 
-    fun addTextClip(start: Double, style: JSONObject, duration: Double? = null, trackId: String? = null) =
+    fun addTextClip(start: Double, style: JSONObject, duration: Double? = null, trackId: String? = null, offsetY: Double? = null) =
         op("addTextClip").put("trackId", trackId ?: JSONObject.NULL).put("above", true).put("start", start)
-            .put("style", style).apply { if (duration != null) put("duration", duration) }
+            .put("style", style).apply { if (duration != null) put("duration", duration); if(offsetY!=null) put("offsetY",offsetY) }
 
     /** A caption lane's look ([look] is `{style, offsetY}`), every caption on it restyled to match, words kept. */
     fun setCaptionLook(trackId: String, look: JSONObject) = op("setCaptionLook").put("trackId", trackId).put("look", look)
@@ -293,13 +303,18 @@ object Commands {
 
     fun splitClips(clipIds: List<String>, time: Double) = op("splitClips").put("clipIds", ids(clipIds)).put("time", time)
 
+    fun addFont(family: String, path: String) = op("addFont").put("family",family).put("path",path)
+
+    fun splitTextClip(clipId: String, time: Double, character: Int) =
+        op("splitTextClip").put("clipId", clipId).put("time", time).put("character", character)
+
     fun duplicateClips(clipIds: List<String>) = op("duplicateClips").put("clipIds", ids(clipIds))
 
     fun removeClips(clipIds: List<String>, ripple: Boolean = true) =
         op("removeClips").put("clipIds", ids(clipIds)).put("ripple", ripple)
 
-    fun setClipSpeed(clipId: String, speed: Double) =
-        op("setClipSpeed").put("clipId", clipId).put("speed", speed).put("ripple", true)
+    fun setClipSpeed(clipId: String, speed: Double, ripple:Boolean=true) =
+        op("setClipSpeed").put("clipId", clipId).put("speed", speed).put("ripple", ripple)
 
     fun trimClip(clipId: String, edge: String, delta: Double, ripple: Boolean) =
         op("trimClip").put("clipId", clipId).put("edge", edge).put("delta", delta).put("ripple", ripple)
@@ -343,6 +358,20 @@ object Commands {
 
     /** A new lane, on top of the others unless [bottom]. */
     fun addTrack(bottom: Boolean) = op("addTrack").put("bottom", bottom)
+    fun removeTrack(trackId: String) = op("removeTrack").put("trackId",trackId)
+    fun renameTrack(trackId:String,name:String) = op("renameTrack").put("trackId",trackId).put("name",name)
+    fun reorderTrack(trackId:String,index:Int) = op("reorderTrack").put("trackId",trackId).put("index",index)
+    fun duplicateTrack(trackId:String) = op("duplicateTrack").put("trackId",trackId)
+    fun setRippleMode(timelineId:String,on:Boolean)=op("setRippleMode").put("timelineId",timelineId).put("on",on)
+    fun setRippleGroup(trackId:String,name:String)=op("setRippleGroup").put("trackId",trackId).put("name",name)
+    fun renameRippleGroup(timelineId:String,from:String,to:String)=op("renameRippleGroup").put("timelineId",timelineId).put("from",from).put("to",to)
+    fun groupRippleMove(clipId:String,trackId:String,start:Double)=op("groupRippleMove").put("clipId",clipId).put("trackId",trackId).put("start",start)
+    fun groupRippleSpeed(clipId:String,speed:Double)=op("groupRippleSpeed").put("clipId",clipId).put("speed",speed)
+    fun groupRippleDelete(clipId:String)=op("groupRippleDelete").put("clipId",clipId)
+    fun groupRippleTrim(clipId:String,edge:String,delta:Double)=op("groupRippleTrim").put("clipId",clipId).put("edge",edge).put("delta",delta)
+    fun groupRippleInsert(mediaId:String,trackId:String,start:Double)=op("groupRippleInsert").put("mediaId",mediaId).put("trackId",trackId).put("start",start)
+
+    fun setTrackFlag(trackId: String, flag: String, value: Boolean) = op("setTrackFlag").put("trackId",trackId).put("flag",flag).put("value",value)
 
     /** A transition as a clip of its own over the lanes beneath it. */
     fun addTransitionClip(transitionId: String, name: String, start: Double, duration: Double? = null, trackId: String? = null) =

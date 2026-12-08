@@ -259,7 +259,52 @@ impl Ed<'_> {
         self.d.lanes.update(lane, |l| match flag {
             LaneFlag::Visible => l.visible = value,
             LaneFlag::Muted => l.muted = value,
+            LaneFlag::Locked => l.locked = value,
         })?;
+        Ok(())
+    }
+
+    pub(crate) fn rename_lane(&mut self, lane: LaneId, name: &str) -> Result<(), CommandError> {
+        let name = name.trim();
+        if name.chars().count() > 80 { return refuse("Track name is too long"); }
+        self.d.lanes.update(lane, |l| l.name = name.to_owned())?;
+        Ok(())
+    }
+
+    pub(crate) fn reorder_lane(&mut self, lane: LaneId, index: usize) -> Result<(), CommandError> {
+        let sequence = self.sequence_of(lane)?;
+        let mut order = lanes(self.d, sequence);
+        let old = order.iter().position(|id| *id == lane).ok_or_else(|| CommandError::Refused("Unknown track".into()))?;
+        if index >= order.len() { return refuse("Invalid track position"); }
+        if old == index { return Ok(()); }
+        order.remove(old);
+        let low = index.checked_sub(1).and_then(|i| order.get(i)).and_then(|id| self.d.lanes.get(*id)).map(|l| l.order.clone());
+        let high = order.get(index).and_then(|id| self.d.lanes.get(*id)).map(|l| l.order.clone());
+        let key = crate::model::OrderKey::between(low.as_ref(), high.as_ref()).ok_or_else(|| CommandError::Refused("Invalid lane order".into()))?;
+        self.d.lanes.update(lane, |l| l.order = key)?;
+        Ok(())
+    }
+
+    pub(crate) fn duplicate_lane(&mut self, lane: LaneId) -> Result<(), CommandError> {
+        let source = self.d.lanes.get(lane).cloned().ok_or_else(|| CommandError::Refused("Unknown track".into()))?;
+        let items: Vec<_> = self.d.items.index().on_lane(lane).filter_map(|(id,_,_)| self.d.items.get(id).cloned()).collect();
+        if items.iter().any(|i| i.link.is_some() || i.cut_in.is_some()) {
+            return refuse("Detach linked clips and transitions before duplicating this track");
+        }
+        let dest = self.new_lane(source.sequence, Stack::Above(lane))?;
+        self.d.lanes.update(dest, |l| {
+            l.name = if source.name.is_empty() { String::new() } else { format!("{} copy", source.name.chars().take(75).collect::<String>()) };
+            l.visible = source.visible;
+            l.muted = source.muted;
+            l.captions = source.captions.clone();
+            l.ripple_group = source.ripple_group.clone();
+        })?;
+        for item in items {
+            let mut copy = self.copy_of(&item)?;
+            copy.lane = dest;
+            self.insert_item(copy)?;
+        }
+        self.out.created = Some(dest.any());
         Ok(())
     }
 

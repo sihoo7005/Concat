@@ -92,6 +92,9 @@ private class NativePreview(private val preview: Preview) : PreviewBridge {
         }
     }
 
+    override fun setPreviewFps(fps: Int) = preview.setPreviewFps(fps.toUInt())
+    override fun setProxyPolicy(policy: Int) = preview.setProxyPolicy(policy.toUInt())
+    override fun showTextDraft(command: String) = preview.showTextDraft(command)
     override fun play() = preview.play()
     override fun pause() = preview.pause()
     override fun seek(seconds: Double) = preview.seek(seconds)
@@ -99,6 +102,9 @@ private class NativePreview(private val preview: Preview) : PreviewBridge {
     override fun duration(): Double = preview.duration()
     override fun isPlaying(): Boolean = preview.isPlaying()
     override fun slower(): Boolean = preview.stats().fallbacks > 0uL
+    override fun metrics(): PreviewMetrics = preview.stats().let {
+        PreviewMetrics(it.renderer,it.playFps,it.lastDecodeMs,it.lastDrawMs,it.lateFrames.toLong(),it.fallbacks.toLong(),it.frames.toLong())
+    }
     override fun release() {
         preview.detachSurface()
         preview.close()

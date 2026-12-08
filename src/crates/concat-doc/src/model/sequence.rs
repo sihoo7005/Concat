@@ -33,6 +33,8 @@ pub struct Sequence {
     /// the main lane, so what was placed against the footage stays on
     /// the frames it was placed against.
     pub linkage: bool,
+    /// Explicit mobile group ripple mode; old documents default to off.
+    pub ripple_mode: bool,
     /// Markers on its timeline.
     pub markers: Vec<Entry<Marker>>,
     /// Fields this build does not know.
@@ -48,6 +50,7 @@ impl Sequence {
             frame,
             background: Background::None,
             linkage: true,
+            ripple_mode: false,
             markers: Vec::new(),
             residual: Residual::default(),
         }
@@ -154,6 +157,12 @@ pub struct Lane {
     /// A caption lane's look, which its captions are placed in and
     /// restyled to as one edit; none for any other lane.
     pub captions: Option<CaptionLook>,
+    /// Optional user-facing track name.
+    pub name: String,
+    /// Prevent clip changes and track removal while locked.
+    pub locked: bool,
+    /// Empty means only this lane participates; matching names link lanes within a sequence.
+    pub ripple_group: String,
     /// Fields this build does not know.
     pub residual: Residual,
 }
@@ -168,6 +177,9 @@ impl Lane {
             visible: true,
             muted: false,
             captions: None,
+            name: String::new(),
+            locked: false,
+            ripple_group: String::new(),
             residual: Residual::default(),
         }
     }
@@ -266,7 +278,7 @@ impl Weigh for Lane {
         let look = self.captions.as_ref().map_or(0, |look| {
             std::mem::size_of::<CaptionLook>() + look.title.font_family.len()
         });
-        std::mem::size_of::<Lane>() + self.order.as_str().len() + look + self.residual.weight()
+        std::mem::size_of::<Lane>() + self.order.as_str().len() + self.name.len() + self.ripple_group.len() + look + self.residual.weight()
     }
 }
 

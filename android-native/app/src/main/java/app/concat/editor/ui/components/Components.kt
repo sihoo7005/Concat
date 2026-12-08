@@ -8,6 +8,8 @@ import app.concat.editor.R
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +37,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -59,6 +63,7 @@ fun ConcatIcon(icon: ImageVector, modifier: Modifier = Modifier, tint: Color = C
 }
 
 /** A round icon button: 40dp to touch, the glyph at 22. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun IconAction(
     icon: ImageVector,
@@ -69,12 +74,13 @@ fun IconAction(
     tint: Color = ConcatColors.fg,
     size: Dp = 22.dp,
     box: Dp = 40.dp,
+    onLongClick: (() -> Unit)? = null,
 ) {
     Box(
         modifier
             .size(box)
             .clip(CircleShape)
-            .clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = onClick)
+            .combinedClickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = onClick,onLongClick=onLongClick)
             .alpha(if (enabled) 1f else 0.35f),
         contentAlignment = Alignment.Center,
     ) { ConcatIcon(icon, tint = tint, size = size, label = label) }
@@ -160,19 +166,24 @@ fun ValueSlider(
     onChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
     steps: Int = 0,
+    rail: SliderRail? = null,
+    numericRange: ClosedFloatingPointRange<Float> = range,
+    dragSnap: ((Float)->Float)? = null,
     onDone: () -> Unit = {},
 ) {
+    var numeric by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    var raw by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf("") }
     Column(modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = ConcatType.label, color = ConcatColors.fgMuted, modifier = Modifier.weight(1f))
-            Text(describe(value), style = ConcatType.timecode, color = ConcatColors.accent)
+            Text(describe(value), style = ConcatType.timecode, color = ConcatColors.accent, modifier=Modifier.clickable { raw=value.toString(); numeric=true })
         }
         Slider(
-            value = value.coerceIn(range),
-            onValueChange = onChange,
+            value = rail?.position(value) ?: value.coerceIn(range),
+            onValueChange = { onChange(rail?.value(it) ?: dragSnap?.invoke(it) ?: it) },
             onValueChangeFinished = onDone,
-            valueRange = range,
-            steps = steps,
+            valueRange = if(rail!=null) 0f..1f else range,
+            steps = if(rail!=null) 0 else steps,
             colors = SliderDefaults.colors(
                 thumbColor = ConcatColors.fgHot,
                 activeTrackColor = ConcatColors.accent,
@@ -182,6 +193,19 @@ fun ValueSlider(
             ),
             modifier = Modifier.height(36.dp),
         )
+    }
+    if(numeric) {
+        val parsed=raw.toFloatOrNull()?.takeIf{it.isFinite() && it in numericRange}
+        androidx.compose.material3.AlertDialog(onDismissRequest={numeric=false},
+            title={Text(label)},
+            text={Column {
+                Text("Range: ${numericRange.start} to ${numericRange.endInclusive}")
+                androidx.compose.material3.OutlinedTextField(raw,{raw=it},singleLine=true,
+                    keyboardOptions=androidx.compose.foundation.text.KeyboardOptions(keyboardType=androidx.compose.ui.text.input.KeyboardType.Text))
+                if(numericRange.start<0) androidx.compose.material3.TextButton(onClick={raw=if(raw.startsWith("-"))raw.drop(1) else "-"+raw}){Text("±")}
+            }},
+            confirmButton={androidx.compose.material3.TextButton(enabled=parsed!=null,onClick={parsed?.let(onChange);onDone();numeric=false}){Text("Apply")}},
+            dismissButton={androidx.compose.material3.TextButton(onClick={numeric=false}){Text("Cancel")}})
     }
 }
 
@@ -236,7 +260,7 @@ fun ToolPanel(
         }
         // Weighted, so a body taller than the room left scrolls (or clips)
         // inside it rather than pushing the header out.
-        val body = Modifier.weight(1f, fill = false).fillMaxWidth().padding(padding)
+        val body = Modifier.weight(1f, fill = !scroll).fillMaxWidth().padding(padding)
         Column(
             if (scroll) body.verticalScroll(rememberScrollState()) else body,
             verticalArrangement = Arrangement.spacedBy(Spacing.md),

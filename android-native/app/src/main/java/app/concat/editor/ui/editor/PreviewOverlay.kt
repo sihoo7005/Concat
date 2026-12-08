@@ -33,6 +33,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntSize
 import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipBounds
 import app.concat.editor.api.ClipKind
@@ -49,9 +50,12 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /** A picture's placement as concat-doc keeps it: scale, offsets as fractions of the frame, clockwise degrees. */
-data class Placement(val scale: Double, val offsetX: Double, val offsetY: Double, val rotation: Double) {
+data class Placement(val scale: Double, val offsetX: Double, val offsetY: Double, val rotation: Double, val stretchX: Double=1.0, val stretchY: Double=1.0) {
     companion object {
-        fun of(clip: Clip) = Placement(clip.scale, clip.offsetX, clip.offsetY, clip.rotation)
+        fun of(clip: Clip, position: Double): Placement {
+            val at=clip.atFraction(position)
+            return Placement(clip.evaluated("scale",at,clip.scale),clip.evaluated("offsetX",at,clip.offsetX),clip.evaluated("offsetY",at,clip.offsetY),clip.evaluated("rotation",at,clip.rotation),clip.evaluated("stretchX",at,clip.stretchX),clip.evaluated("stretchY",at,clip.stretchY))
+        }
     }
 }
 
@@ -100,14 +104,14 @@ private fun boxOf(view: ProjectView, clip: Clip, placement: Placement, frame: Si
     val painted = bounds[clip.id]?.takeIf { clip.kind == ClipKind.Text || clip.kind == ClipKind.Shape }
     if (painted != null) {
         // The block's offset is canvas pixels: it scales and turns with the clip.
-        val px = (painted.offsetX * frame.width).toFloat() * scale
-        val py = (painted.offsetY * frame.height).toFloat() * scale
+        val px = (painted.offsetX * frame.width).toFloat() * scale * placement.stretchX.toFloat()
+        val py = (painted.offsetY * frame.height).toFloat() * scale * placement.stretchY.toFloat()
         val r = turn * PI.toFloat() / 180f
         val shift = Offset(px * cos(r) - py * sin(r), px * sin(r) + py * cos(r))
         return Box(
             centre + shift,
-            (painted.width * frame.width).toFloat() * scale,
-            (painted.height * frame.height).toFloat() * scale,
+            (painted.width * frame.width).toFloat() * scale * placement.stretchX.toFloat(),
+            (painted.height * frame.height).toFloat() * scale * placement.stretchY.toFloat(),
             turn,
             anchor = centre,
         )
@@ -118,20 +122,42 @@ private fun boxOf(view: ProjectView, clip: Clip, placement: Placement, frame: Si
         val lines = (style?.optString("content") ?: clip.name).lines().ifEmpty { listOf("") }
         val longest = lines.maxOf { it.length }.coerceAtLeast(1)
         val pad = font * 0.3f
-        return Box(centre, longest * font * 0.5f + pad * 2, lines.size * font * 1.2f + pad * 2, turn)
+        return Box(centre, (longest * font * 0.5f + pad * 2)*placement.stretchX.toFloat(), (lines.size * font * 1.2f + pad * 2)*placement.stretchY.toFloat(), turn)
     }
     if (clip.kind == ClipKind.Shape) {
         // Until it is painted: a figure's default size, a third of the frame's height.
         val side = 0.35f * frame.height * scale
-        return Box(centre, side, side, turn)
+        return Box(centre, side*placement.stretchX.toFloat(), side*placement.stretchY.toFloat(), turn)
     }
     val media = view.mediaOf(clip)
-    val aspect = if (media != null && media.width > 0 && media.height > 0) media.width.toFloat() / media.height else frame.width / frame.height
-    val fitted = if (aspect > frame.width / frame.height) Size(frame.width, frame.width / aspect) else Size(frame.height * aspect, frame.height)
-    return Box(centre, fitted.width * scale, fitted.height * scale, turn)
+    val sourceW = media?.width?.takeIf { it > 0 }?.toFloat() ?: view.width.coerceAtLeast(1).toFloat()
+    val sourceH = media?.height?.takeIf { it > 0 }?.toFloat() ?: view.height.coerceAtLeast(1).toFloat()
+    // Match concat-render Crop::rect and Geometry::of: crop the source
+    // first, then contain-fit the remaining rectangle inside the output.
+    fun edge(name: String) = (clip.crop?.optDouble(name, 0.0) ?: 0.0)
+        .takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)?.toFloat() ?: 0f
+    val left = edge("left")
+    val top = edge("top")
+    val right = edge("right")
+    val bottom = edge("bottom")
+    val x = (left * sourceW).coerceIn(0f, sourceW - 1f)
+    val y = (top * sourceH).coerceIn(0f, sourceH - 1f)
+    val croppedW = ((1f - left - right).coerceAtLeast(0.1f) * sourceW)
+        .coerceAtLeast(1f).coerceAtMost(sourceW - x)
+    val croppedH = ((1f - top - bottom).coerceAtLeast(0.1f) * sourceH)
+        .coerceAtLeast(1f).coerceAtMost(sourceH - y)
+    val fit = minOf(frame.width / croppedW, frame.height / croppedH)
+    val fitted = Size(croppedW * fit, croppedH * fit)
+    return Box(centre, fitted.width * scale * placement.stretchX.toFloat(), fitted.height * scale * placement.stretchY.toFloat(), turn)
 }
 
 private enum class Grip { None, Body, Corner }
+
+/** The same centred, pixel-rounded frame as the underlying preview surface. */
+private fun frameOrigin(workspace: Size, frame: Size): Offset = Offset(
+    ((workspace.width-frame.width)/2f).roundToInt().toFloat(),
+    ((workspace.height-frame.height)/2f).roundToInt().toFloat(),
+)
 
 /**
  * Editing on the preview: tap a title, picture or overlay to select it;
@@ -144,6 +170,7 @@ private enum class Grip { None, Body, Corner }
 @Composable
 fun PreviewOverlay(
     view: ProjectView,
+    frameSize: IntSize,
     position: Double,
     selected: String?,
     mainTrackId: String?,
@@ -158,6 +185,7 @@ fun PreviewOverlay(
     var guides by remember { mutableStateOf(Pair(false, false)) }
     var moving by remember { mutableStateOf(false) }
     val currentView by rememberUpdatedState(view)
+    val currentFrameSize by rememberUpdatedState(frameSize)
     val currentBounds by rememberUpdatedState(bounds)
     val currentPosition by rememberUpdatedState(position)
     val currentSelected by rememberUpdatedState(selected)
@@ -171,7 +199,7 @@ fun PreviewOverlay(
         if (selected != null) appear.animateTo(1f, Motion.tweenShort())
     }
     // The document caught up with what was drawn: let the live copy go.
-    val committed = view.clip(live?.first)?.let { Placement.of(it) }
+    val committed = view.clip(live?.first)?.let { Placement.of(it,position) }
     LaunchedEffect(committed) { if (!moving) live = null }
 
     fun visible(clips: List<Clip>, at: Double) = clips.filter { it.placeable && at >= it.start && at < it.end }
@@ -186,7 +214,7 @@ fun PreviewOverlay(
                     .thenByDescending { it.kind == ClipKind.Text }
                     .thenByDescending { order.indexOf(it.trackId) },
             )
-            .firstOrNull { boxOf(v, it, Placement.of(it), frame, currentBounds).contains(point, 8f) }
+            .firstOrNull { boxOf(v, it, Placement.of(it,currentPosition), frame, currentBounds).contains(point, 8f) }
     }
 
     var lastTap by remember { mutableStateOf(Pair("", 0L)) }
@@ -195,7 +223,9 @@ fun PreviewOverlay(
         modifier.fillMaxSize().pointerInput(Unit) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                val frame = Size(size.width.toFloat(), size.height.toFloat())
+                val frame = Size(currentFrameSize.width.toFloat(), currentFrameSize.height.toFloat())
+                val origin = frameOrigin(Size(size.width.toFloat(),size.height.toFloat()),frame)
+                val downPoint = down.position - origin
                 val v = currentView
                 val chosen = v.clip(currentSelected)?.takeIf { it.placeable && currentPosition >= it.start && currentPosition < it.end }
                 val handleReach = 24.dp.toPx()
@@ -203,13 +233,13 @@ fun PreviewOverlay(
                 var target: Clip? = null
                 // A title or overlay under the finger wins over the main
                 // picture behind it, even while that picture is selected.
-                val hit = hitTest(down.position, frame)
+                val hit = hitTest(downPoint, frame)
                 val over = hit?.takeIf { it.id != chosen?.id && it.trackId != mainTrackId }
-                if (chosen != null) {
-                    val box = boxOf(v, chosen, live?.takeIf { it.first == chosen.id }?.second ?: Placement.of(chosen), frame, currentBounds)
+                if (chosen != null && v.tracks.none { it.id == chosen.trackId && it.locked }) {
+                    val box = boxOf(v, chosen, live?.takeIf { it.first == chosen.id }?.second ?: Placement.of(chosen,currentPosition), frame, currentBounds)
                     when {
-                        box.corners.any { (it - down.position).getDistance() < handleReach } -> grip = Grip.Corner
-                        over == null && box.contains(down.position, 6f) -> grip = Grip.Body
+                        box.corners.any { (it - downPoint).getDistance() < handleReach } -> grip = Grip.Corner
+                        over == null && box.contains(downPoint, 6f) -> grip = Grip.Body
                     }
                     if (grip != Grip.None) target = chosen
                 }
@@ -232,11 +262,15 @@ fun PreviewOverlay(
                 }
                 down.consume()
                 if (clip.id != currentSelected) select(clip.id)
+                if (v.tracks.any { it.id == clip.trackId && it.locked }) {
+                    live = null
+                    return@awaitEachGesture
+                }
 
-                val start = live?.takeIf { it.first == clip.id }?.second ?: Placement.of(clip)
+                val start = live?.takeIf { it.first == clip.id }?.second ?: Placement.of(clip,currentPosition)
                 var now = start
                 val startBox = boxOf(v, clip, start, frame, currentBounds)
-                val grabbed = down.position - startBox.anchor
+                val grabbed = downPoint - startBox.anchor
                 var travelled = 0f
                 var twoFingers = false
                 val snapPx = 8.dp.toPx()
@@ -246,14 +280,17 @@ fun PreviewOverlay(
                     val event = awaitPointerEvent()
                     val pressed = event.changes.filter { it.pressed }
                     if (pressed.isEmpty()) break
+                    if (currentView.tracks.any { it.id == clip.trackId && it.locked }) {
+                        travelled = 0f; live = null; break
+                    }
                     if (pressed.size > 1) twoFingers = true
                     var scale = now.scale
                     var rotation = now.rotation
                     var centre: Offset
                     if (grip == Grip.Corner && !twoFingers) {
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        val from = down.position - startBox.anchor
-                        val to = change.position - startBox.anchor
+                        val from = downPoint - startBox.anchor
+                        val to = change.position - origin - startBox.anchor
                         scale = (start.scale * to.getDistance() / max(1f, from.getDistance())).coerceIn(0.05, 8.0)
                         rotation = start.rotation + (atan2(to.y, to.x) - atan2(from.y, from.x)) * 180.0 / PI
                         centre = startBox.anchor
@@ -266,7 +303,7 @@ fun PreviewOverlay(
                         travelled += pan.getDistance() + 20f
                     } else {
                         val change = event.changes.firstOrNull { it.id == down.id } ?: pressed.first()
-                        centre = change.position - grabbed
+                        centre = change.position - origin - grabbed
                         travelled = max(travelled, (change.position - down.position).getDistance())
                     }
                     // Snap the centre to the frame's middle lines, and square turns.
@@ -282,7 +319,7 @@ fun PreviewOverlay(
                         scale,
                         ((centre.x - frame.width / 2) / frame.width).toDouble(),
                         ((centre.y - frame.height / 2) / frame.height).toDouble(),
-                        rotation,
+                        rotation, start.stretchX, start.stretchY,
                     )
                     if (travelled > viewConfiguration.touchSlop) {
                         live = clip.id to now
@@ -292,13 +329,13 @@ fun PreviewOverlay(
                 }
                 moving = false
                 guides = Pair(false, false)
-                if (travelled > viewConfiguration.touchSlop) {
+                if (travelled > viewConfiguration.touchSlop && currentView.tracks.none { it.id == clip.trackId && it.locked }) {
                     live = clip.id to now
                     commit(clip.id, now)
                 } else {
                     // A tap; two on one title edit its words.
                     val time = down.uptimeMillis
-                    if (clip.kind == ClipKind.Text && lastTap.first == clip.id && time - lastTap.second < viewConfiguration.doubleTapTimeoutMillis + 100) {
+                    if (currentView.tracks.none{it.id==clip.trackId&&it.locked} && clip.kind == ClipKind.Text && lastTap.first == clip.id && time - lastTap.second < viewConfiguration.doubleTapTimeoutMillis + 100) {
                         editText(clip.id)
                         lastTap = Pair("", 0L)
                     } else {
@@ -308,7 +345,9 @@ fun PreviewOverlay(
             }
         },
     ) {
-        val frame = size
+        val frame = Size(frameSize.width.toFloat(),frameSize.height.toFloat())
+        val origin = frameOrigin(size,frame)
+        translate(origin.x,origin.y) {
         val stroke = 1.5.dp.toPx()
         if (moving) {
             // The safe area, and the centre guides when snapped.
@@ -323,8 +362,9 @@ fun PreviewOverlay(
             if (guides.first) drawLine(ConcatColors.accent, Offset(frame.width / 2, 0f), Offset(frame.width / 2, frame.height), 1.5.dp.toPx())
             if (guides.second) drawLine(ConcatColors.accent, Offset(0f, frame.height / 2), Offset(frame.width, frame.height / 2), 1.5.dp.toPx())
         }
-        val clip = view.clip(selected)?.takeIf { it.placeable && position >= it.start && position < it.end } ?: return@Canvas
-        val placement = live?.takeIf { it.first == clip.id }?.second ?: Placement.of(clip)
+        val clip = view.clip(selected)?.takeIf { it.placeable && position >= it.start && position < it.end } ?: return@translate
+        val locked = view.tracks.any { it.id == clip.trackId && it.locked }
+        val placement = live?.takeIf { !locked && it.first == clip.id }?.second ?: Placement.of(clip,position)
         val box = boxOf(view, clip, placement, frame, bounds)
         val alpha = appear.value
         val outline = Path().apply {
@@ -335,6 +375,7 @@ fun PreviewOverlay(
         }
         drawPath(outline, Color.Black.copy(alpha = 0.35f * alpha), style = Stroke(stroke + 2.dp.toPx()))
         drawPath(outline, Color.White.copy(alpha = alpha), style = Stroke(stroke))
+        if (locked) return@translate
         val corners = box.corners
         for ((i, corner) in corners.withIndex()) {
             if (i == 2) continue
@@ -351,6 +392,7 @@ fun PreviewOverlay(
             rotate(box.degrees, Offset(g / 2, g / 2)) {
                 with(rotateGlyph) { draw(Size(g, g), alpha = alpha, colorFilter = ColorFilter.tint(ConcatColors.onAccent)) }
             }
+        }
         }
     }
 }

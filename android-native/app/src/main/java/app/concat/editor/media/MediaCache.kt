@@ -49,16 +49,24 @@ class MediaCache(private val api: ConcatApi, private val scope: CoroutineScope) 
     private val peaks = LruCache<String, Peaks>(48)
     private val pending = HashSet<Any>()
     private val refused = HashSet<Any>()
-    private val gate = Semaphore(2)
+    private val gate = Semaphore(1)
+    private var playbackActive = false
+    // Main-thread only. Do not start new thumbnail or waveform decoding while playing.
+    fun setPlaybackActive(active: Boolean) {
+        if(playbackActive==active) return
+        playbackActive=active
+        if(!active) version++
+    }
 
     /** The strip for [key], or the nearest one held for the same stretch, or null while it loads. */
     fun strip(key: StripKey): ImageBitmap? {
         strips.get(key)?.let { return it }
-        if (key !in pending && key !in refused) {
+        if (!playbackActive && key !in pending && key !in refused) {
             pending += key
             scope.launch(Dispatchers.Main) {
                 try {
                     val image = gate.withPermit {
+                        if(playbackActive) return@withPermit null
                         val bytes = api.mediaFilmstrip(key.file, key.from, key.to, key.count, key.height)
                         withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }
                     }
@@ -66,7 +74,7 @@ class MediaCache(private val api: ConcatApi, private val scope: CoroutineScope) 
                         strips.put(key, image)
                         nearest.put(key.range, image)
                         version++
-                    } else {
+                    } else if(!playbackActive) {
                         refused += key
                     }
                 } catch (error: Exception) {
@@ -86,11 +94,11 @@ class MediaCache(private val api: ConcatApi, private val scope: CoroutineScope) 
     fun peaks(projectPath: String?, file: String): Peaks? {
         peaks.get(file)?.let { return it }
         val key = "peaks:$file"
-        if (key !in pending && key !in refused) {
+        if (!playbackActive && key !in pending && key !in refused) {
             pending += key
             scope.launch(Dispatchers.Main) {
                 try {
-                    val outline = gate.withPermit { api.mediaPeaks(projectPath, file, PER_SECOND) }
+                    val outline = gate.withPermit { if(playbackActive) null else api.mediaPeaks(projectPath, file, PER_SECOND) } ?: return@launch
                     peaks.put(file, outline)
                     version++
                 } catch (error: Exception) {

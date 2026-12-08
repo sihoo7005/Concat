@@ -153,7 +153,7 @@ impl Ed<'_> {
     ) -> Result<LaneId, CommandError> {
         let free = lanes(self.d, sequence)
             .into_iter()
-            .find(|lane| is_free(self.d, *lane, start, len, &[]));
+            .find(|lane| self.d.lanes.get(*lane).is_some_and(|l| !l.locked) && is_free(self.d, *lane, start, len, &[]));
         match free {
             Some(lane) => Ok(lane),
             None => self.new_lane(sequence, Stack::Top),
@@ -173,7 +173,7 @@ impl Ed<'_> {
             .iter()
             .rposition(|lane| !is_free(self.d, *lane, start, len, &[]));
         let from = highest.map_or(0, |at| at + 1);
-        match all.get(from) {
+        match all[from..].iter().find(|id| self.d.lanes.get(**id).is_some_and(|l| l.visible && !l.locked && l.captions.is_none())) {
             Some(lane) => Ok(*lane),
             None => self.new_lane(sequence, Stack::Top),
         }

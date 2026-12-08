@@ -367,6 +367,8 @@ pub enum TrackFlag {
     Visible,
     /// Its sound silent.
     Muted,
+    /// Protect the track from edits.
+    Locked,
 }
 
 /// The two ways a picture is sized to the frame.
@@ -1823,6 +1825,11 @@ pub enum Command {
         clip_ids: Vec<String>,
         time: f64,
     },
+    SplitTextClip {
+        clip_id: String,
+        time: f64,
+        character: u32,
+    },
     DuplicateClips {
         clip_ids: Vec<String>,
     },
@@ -1922,6 +1929,17 @@ pub enum Command {
         flag: TrackFlag,
         value: bool,
     },
+    RenameTrack { track_id: String, name: String },
+    SetRippleMode { timeline_id: String, on: bool },
+    SetRippleGroup { track_id: String, name: String },
+    RenameRippleGroup { timeline_id: String, from: String, to: String },
+    GroupRippleDelete { clip_id: String },
+    GroupRippleMove { clip_id:String,track_id:String,start:f64 },
+    GroupRippleSpeed { clip_id:String,speed:f64 },
+    GroupRippleTrim { clip_id: String, edge: TrimEdge, delta: f64 },
+    GroupRippleInsert { media_id: String, track_id: String, start: f64 },
+    ReorderTrack { track_id: String, index: usize },
+    DuplicateTrack { track_id: String },
     AddTimeline,
     RemoveTimeline {
         timeline_id: String,
@@ -2733,6 +2751,11 @@ pub fn to_doc(model: &Model, command: &Command) -> Result<doc::Command, String> 
             items: ids(clip_ids)?,
             at: place(*time, "time")?,
         },
+        W::SplitTextClip { clip_id, time, character } => D::SplitTextClip {
+            item: id(clip_id)?,
+            at: place(*time, "time")?,
+            character: *character,
+        },
         W::DuplicateClips { clip_ids } => D::DuplicateClips {
             items: ids(clip_ids)?,
         },
@@ -2871,9 +2894,21 @@ pub fn to_doc(model: &Model, command: &Command) -> Result<doc::Command, String> 
             flag: match flag {
                 TrackFlag::Visible => doc::LaneFlag::Visible,
                 TrackFlag::Muted => doc::LaneFlag::Muted,
+                TrackFlag::Locked => doc::LaneFlag::Locked,
             },
             value: *value,
         },
+        W::RenameTrack { track_id, name } => D::RenameTrack { lane: id(track_id)?, name: name.clone() },
+        W::SetRippleMode { timeline_id, on } => D::SetRippleMode { sequence:id(timeline_id)?,on:*on },
+        W::SetRippleGroup { track_id, name } => D::SetRippleGroup { lane:id(track_id)?,name:name.clone() },
+        W::RenameRippleGroup { timeline_id, from, to } => D::RenameRippleGroup { sequence:id(timeline_id)?,from:from.clone(),to:to.clone() },
+        W::GroupRippleDelete { clip_id } => D::GroupRippleDelete { item:id(clip_id)? },
+        W::GroupRippleMove {clip_id,track_id,start}=>D::GroupRippleMove{item:id(clip_id)?,lane:id(track_id)?,start:place(*start,"start")?},
+        W::GroupRippleSpeed {clip_id,speed:s}=>D::GroupRippleSpeed{item:id(clip_id)?,speed:speed(*s)?},
+        W::GroupRippleTrim { clip_id,edge,delta } => D::GroupRippleTrim {item:id(clip_id)?,edge:match edge {TrimEdge::Start=>doc::Edge::Head,TrimEdge::End=>doc::Edge::Tail},delta:distance(*delta,"delta")?},
+        W::GroupRippleInsert { media_id,track_id,start } => D::GroupRippleInsert {media:id(media_id)?,lane:id(track_id)?,start:place(*start,"start")?},
+        W::ReorderTrack { track_id, index } => D::ReorderTrack { lane: id(track_id)?, index: *index },
+        W::DuplicateTrack { track_id } => D::DuplicateTrack { lane: id(track_id)? },
         W::AddTimeline => D::AddTimeline,
         W::RemoveTimeline { timeline_id } => D::RemoveTimeline {
             sequence: id(timeline_id)?,

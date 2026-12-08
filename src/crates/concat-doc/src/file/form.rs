@@ -1463,18 +1463,21 @@ impl Form for Sequence {
         always(out, obj, "frame", &self.frame);
         field(out, obj, "background", &self.background, &Background::None);
         field(out, obj, "linkage", &self.linkage, &true);
+        field(out, obj, "rippleMode", &self.ripple_mode, &false);
         entries_field(out, obj, "markers", &self.markers);
         out.end(rec);
     }
     fn get(node: &Node<'_>, cx: &mut Cx) -> R<Self> {
         let (mut name, mut frame) = (None, None);
         let (mut background, mut linkage, mut markers) = (Background::None, true, Vec::new());
+        let mut ripple_mode = false;
         let (own, derived) = record(node, cx, |key, node, cx| {
             match key {
                 "name" => name = Some(String::get(node, cx)?),
                 "frame" => frame = Some(Frame::get(node, cx)?),
                 "background" => background = Background::get(node, cx)?,
                 "linkage" => linkage = bool::get(node, cx)?,
+                "rippleMode" => ripple_mode = bool::get(node, cx)?,
                 "markers" => markers = get_entries(node, cx, "a marker")?,
                 _ => return Ok(false),
             }
@@ -1485,6 +1488,7 @@ impl Form for Sequence {
             frame: need(frame, "frame")?,
             background,
             linkage,
+            ripple_mode,
             markers,
             residual: Residual {
                 fields: own,
@@ -1505,11 +1509,16 @@ impl Form for Lane {
         field(out, obj, "visible", &self.visible, &true);
         field(out, obj, "muted", &self.muted, &false);
         field(out, obj, "captions", &self.captions, &None);
+        field(out, obj, "name", &self.name, &String::new());
+        field(out, obj, "locked", &self.locked, &false);
+        field(out, obj, "rippleGroup", &self.ripple_group, &String::new());
         out.end(rec);
     }
     fn get(node: &Node<'_>, cx: &mut Cx) -> R<Self> {
         let (mut sequence, mut order) = (None, None);
         let (mut visible, mut muted, mut captions) = (true, false, None);
+        let (mut name, mut locked) = (String::new(), false);
+        let mut ripple_group = String::new();
         let (own, derived) = record(node, cx, |key, node, cx| {
             match key {
                 "sequence" => sequence = Some(SequenceId::get(node, cx)?),
@@ -1517,6 +1526,9 @@ impl Form for Lane {
                 "visible" => visible = bool::get(node, cx)?,
                 "muted" => muted = bool::get(node, cx)?,
                 "captions" => captions = Option::<CaptionLook>::get(node, cx)?,
+                "name" => name = String::get(node, cx)?,
+                "locked" => locked = bool::get(node, cx)?,
+                "rippleGroup" => ripple_group = String::get(node, cx)?,
                 _ => return Ok(false),
             }
             Ok(true)
@@ -1527,6 +1539,9 @@ impl Form for Lane {
             visible,
             muted,
             captions,
+            name,
+            locked,
+            ripple_group,
             residual: Residual {
                 fields: own,
                 derived: None,

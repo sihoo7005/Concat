@@ -178,9 +178,8 @@ struct KnownModel {
 
 /// The models the settings panel offers, fastest first.
 ///
-/// All from the official `ggerganov/whisper.cpp` conversions. Nothing bigger
-/// than `small`: `medium` is 1.5 GB and minutes-per-minute on CPU, which is
-/// the opposite of what this feature is for.
+/// All from the official `ggerganov/whisper.cpp` conversions. Turbo is
+/// optional because its memory and download requirements are substantial.
 const KNOWN_MODELS: &[KnownModel] = &[
     KnownModel {
         id: "tiny.en",
@@ -225,9 +224,25 @@ const KNOWN_MODELS: &[KnownModel] = &[
     KnownModel {
         id: "small",
         label: "Small (Multilingual)",
-        blurb: "Best quality offered, any language.",
+        blurb: "Better wording, any language.",
         approx_bytes: 487_601_967,
         sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v3-turbo-q5_0",
+        label: "Whisper Turbo (Q5)",
+        blurb: "Multilingual Turbo, smaller download; uses more memory than Small.",
+        approx_bytes: 574_041_195,
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v3-turbo",
+        label: "Whisper Turbo (Full)",
+        blurb: "Full multilingual Turbo; large download and memory use.",
+        approx_bytes: 1_624_555_275,
+        sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
         english_only: false,
     },
 ];
@@ -602,21 +617,24 @@ const SAMPLE_RATE: u32 = 16_000;
 
 /// A caption's span drawn in to the speech it covers. Whisper starts a
 /// caption where the one before it ended, so the silence between two lines
-/// went to the second, which came up seconds before it was said (#438); the
-/// voice detector knows where the words begin and end. A caption over no
-/// detected speech - a whisper too quiet for the detector, say - keeps the
-/// times whisper gave it.
-fn on_speech(start: f64, end: f64, speech: &[(f64, f64)]) -> (f64, f64) {
+/// went to the second (#438). Outside the detector's first and last spans,
+/// discard a caption; keep gaps within those bounds in case quiet speech was
+/// missed.
+fn on_speech(start: f64, end: f64, speech: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let Some(&(first, _)) = speech.first() else {
+        return Some((start, end));
+    };
+    let last = speech.last().map_or(first, |span| span.1);
     let mut covered = speech
         .iter()
         .filter(|(from, to)| *from < end && *to > start);
     let Some(&(first, mut last)) = covered.next() else {
-        return (start, end);
+        return (start < last && end > first).then_some((start, end));
     };
     if let Some(&(_, to)) = covered.next_back() {
         last = to;
     }
-    (start.max(first), end.min(last))
+    Some((start.max(first), end.min(last)))
 }
 
 /// What whisper hears of `samples`, and the speech its captions are timed
@@ -642,7 +660,7 @@ fn hear(
             cut.seconds(),
             cut.pieces.len(),
         );
-        return (SpeechReel::whole(samples), Vec::new());
+        return (SpeechReel::whole(samples), spans);
     }
     if !recipe.speech_only {
         return (SpeechReel::whole(samples), spans);
@@ -1104,12 +1122,39 @@ impl Transcriber {
         self.run(dirs, request, Recipe::SHIPPED, progress)
     }
 
+    /// Time-only trace: never includes source paths, audio or recognized text.
+    pub fn transcribe_diagnosed(
+        &self,
+        dirs: &AppDirs,
+        request: &TranscribeRequest,
+        progress: impl FnMut(JobStage) + Send + 'static,
+    ) -> Result<(Vec<Segment>, serde_json::Value), Halt> {
+        let mut trace = Some(serde_json::json!({
+            "version": 1, "requestedModel": request.model_id,
+            "sourceStart": request.source_start, "requestedDuration": request.window,
+            "audioStream": request.audio_stream,
+        }));
+        let segments = self.run_traced(dirs, request, Recipe::SHIPPED, progress, &mut trace)?;
+        Ok((segments, trace.unwrap_or_default()))
+    }
+
     fn run(
         &self,
         dirs: &AppDirs,
         request: &TranscribeRequest,
         recipe: Recipe,
+        progress: impl FnMut(JobStage) + Send + 'static,
+    ) -> Result<Vec<Segment>, Halt> {
+        self.run_traced(dirs, request, recipe, progress, &mut None)
+    }
+
+    fn run_traced(
+        &self,
+        dirs: &AppDirs,
+        request: &TranscribeRequest,
+        recipe: Recipe,
         mut progress: impl FnMut(JobStage) + Send + 'static,
+        trace: &mut Option<serde_json::Value>,
     ) -> Result<Vec<Segment>, Halt> {
         let job = self.gate.begin("transcription")?;
         let cancel = job.cancel_handle();
@@ -1170,7 +1215,23 @@ impl Transcriber {
         // whisper hears the whole of the sound. A clip that is silence
         // throughout has nothing to caption: whisper given silence alone is
         // where "thanks for watching" came from.
-        let (reel, speech) = hear(&samples, speech_spans(dirs, &samples, threads), recipe);
+        let detected = speech_spans(dirs, &samples, threads);
+        if let Some(trace) = trace.as_mut() {
+            trace["decodedSamples"] = serde_json::json!(samples.len());
+            trace["sampleRate"] = serde_json::json!(SAMPLE_RATE);
+            trace["vadAvailable"] = serde_json::json!(detected.is_some());
+            trace["vadCount"] = serde_json::json!(detected.as_ref().map(Vec::len));
+            trace["vadSpans"] = serde_json::json!(detected.as_ref().map(|spans| spans.iter().take(128).collect::<Vec<_>>()));
+        }
+        let (reel, speech) = hear(&samples, detected, recipe);
+        if let Some(trace) = trace.as_mut() {
+            trace["heardDuration"] = serde_json::json!(reel.seconds());
+            trace["reelPieceCount"] = serde_json::json!(reel.pieces.len());
+            trace["reelPieces"] = serde_json::json!(reel.pieces.iter().take(128)
+                .map(|p| [p.at, p.from, p.len]).collect::<Vec<_>>());
+            trace["effectiveSpeechCount"] = serde_json::json!(speech.len());
+            trace["effectiveSpeech"] = serde_json::json!(speech.iter().take(128).collect::<Vec<_>>());
+        }
         if reel.samples.is_empty() {
             return Ok(Vec::new());
         }
@@ -1222,6 +1283,10 @@ impl Transcriber {
         }
 
         if fast_hears(dirs, fast_chosen, language) {
+            if let Some(trace) = trace.as_mut() {
+                trace["actualBackend"] = serde_json::json!("parakeet");
+                trace["language"] = serde_json::json!(language);
+            }
             drop(loaded);
             return run_fast(dirs, &reel, language, &cancel, &mut progress);
         }
@@ -1236,6 +1301,12 @@ impl Transcriber {
         } else {
             request.model_id.clone()
         };
+        if let Some(trace) = trace.as_mut() {
+            trace["actualBackend"] = serde_json::json!("whisper.cpp");
+            trace["actualModel"] = serde_json::json!(whisper_id);
+            trace["gpu"] = serde_json::json!(gpu);
+            trace["language"] = serde_json::json!(language);
+        }
         let context = load_whisper(&mut loaded, dirs, &whisper_id, gpu, &mut progress)?;
         let mut state = context
             .create_state()
@@ -1330,6 +1401,22 @@ impl Transcriber {
         }
 
         let eot = context.token_eot();
+        if let Some(trace) = trace.as_mut() {
+            trace["rawSegmentCount"] = serde_json::json!(state.as_iter().count());
+            trace["rawSegments"] = serde_json::json!(state.as_iter().take(128).map(|segment| {
+                let raw_start = segment.start_timestamp();
+                let raw_end = segment.end_timestamp();
+                let start = reel.to_source(raw_start as f64 / 100.0);
+                let end = reel.to_source(raw_end as f64 / 100.0);
+                serde_json::json!({
+                    "rawCentiseconds": [raw_start, raw_end],
+                    "afterReelSeconds": [start, end],
+                    "afterSpeechSeconds": on_speech(start, end, &speech),
+                    "noSpeechProbability": segment.no_speech_probability(),
+                    "prunedAsSilence": recipe.prune && made_up(&segment, eot),
+                })
+            }).collect::<Vec<_>>());
+        }
         let lines = state.as_iter().filter_map(|segment| {
             if recipe.prune && made_up(&segment, eot) {
                 log::debug!(
@@ -1341,7 +1428,7 @@ impl Transcriber {
             // Whisper's timestamps are centiseconds, in what it heard.
             let start = reel.to_source(segment.start_timestamp() as f64 / 100.0);
             let end = reel.to_source(segment.end_timestamp() as f64 / 100.0);
-            let (start, end) = on_speech(start, end, &speech);
+            let (start, end) = on_speech(start, end, &speech)?;
             let mut text = segment.to_str_lossy().ok()?.trim().to_owned();
             if recipe.prune {
                 text = unloop(&text);
@@ -1834,16 +1921,20 @@ mod tests {
     #[test]
     fn a_caption_starts_and_ends_with_the_speech_it_covers() {
         let speech = [(3.07, 4.93), (14.08, 16.48), (25.09, 27.52)];
-        assert_eq!(on_speech(0.0, 7.0, &speech), (3.07, 4.93));
-        assert_eq!(on_speech(7.0, 18.0, &speech), (14.08, 16.48));
+        assert_eq!(on_speech(0.0, 7.0, &speech), Some((3.07, 4.93)));
+        assert_eq!(on_speech(7.0, 18.0, &speech), Some((14.08, 16.48)));
         // A line whisper split in two keeps its split.
-        assert_eq!(on_speech(25.0, 26.0, &speech), (25.09, 26.0));
-        assert_eq!(on_speech(26.0, 30.0, &speech), (26.0, 27.52));
+        assert_eq!(on_speech(25.0, 26.0, &speech), Some((25.09, 26.0)));
+        assert_eq!(on_speech(26.0, 30.0, &speech), Some((26.0, 27.52)));
         // Two spans under one caption: from the first to the last.
-        assert_eq!(on_speech(0.0, 20.0, &speech), (3.07, 16.48));
-        // Over no detected speech, or with no detector: whisper's times.
-        assert_eq!(on_speech(40.0, 45.0, &speech), (40.0, 45.0));
-        assert_eq!(on_speech(0.0, 7.0, &[]), (0.0, 7.0));
+        assert_eq!(on_speech(0.0, 20.0, &speech), Some((3.07, 16.48)));
+        // Silence outside detected speech is discarded; interior gaps remain
+        // available for real speech the detector missed.
+        assert_eq!(on_speech(0.0, 2.0, &speech), None);
+        assert_eq!(on_speech(5.0, 13.0, &speech), Some((5.0, 13.0)));
+        assert_eq!(on_speech(40.0, 45.0, &speech), None);
+        // If the detector failed entirely, Whisper's times remain usable.
+        assert_eq!(on_speech(0.0, 7.0, &[]), Some((0.0, 7.0)));
     }
 
     #[test]

@@ -307,6 +307,29 @@ impl<S: Schema, C, Sel: Clone, K: PartialEq> History<S, C, Sel, K> {
         }
     }
 
+    /// Rebuild saved steps without replaying commands or reusing minted IDs.
+    /// Reject a non-contiguous archive or a snapshot from a newer mint.
+    pub fn restore_steps(&mut self, steps:Vec<(Document<S>,Document<S>,String,Sel,Sel)>,cursor:usize,origin:Origin)->bool {
+        if cursor>steps.len() || steps.len()>self.budget.max_steps {return false;}
+        let same=|a:&Document<S>,b:&Document<S>| S::diff(&with_present_view(a.tables(),b.tables()),a.tables()).is_empty();
+        for (n,(before,after,_,_,_)) in steps.iter().enumerate(){
+            if [before,after].iter().any(|d|d.mint().counts().any(|(w,c)|c>self.current.mint().issued(w))){return false;}
+            if n>0 && !same(&steps[n-1].1,before){return false;}
+        }
+        if !steps.is_empty(){
+            let anchor=if cursor==0{&steps[0].0}else{&steps[cursor-1].1};
+            if !same(anchor,&self.current){return false;}
+        }
+        self.clear();
+        for (before,after,label,selection_before,selection_after) in steps {
+            let cost=S::diff(before.tables(),after.tables()).cost();
+            self.bytes=self.bytes.saturating_add(cost);
+            self.steps.push_back(Step{planned_at:before.revision(),before,after,label,origin,
+                commands:Vec::new(),selection_before,selection_after,when:Instant::now(),key:None,cost});
+        }
+        self.cursor=cursor;self.enforce();true
+    }
+
     /// The document as it is now.
     pub fn current(&self) -> &Document<S> {
         &self.current

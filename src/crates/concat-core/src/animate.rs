@@ -314,6 +314,12 @@ impl MaskTracks {
 /// - since a mask has no preset to be relative to.
 #[derive(Clone, PartialEq, Debug)]
 pub struct RidingMask {
+    /// Optional fixed output rectangle, as normalized left/top/right/bottom bounds.
+    /// A document marker with mode None; never a picture-space mask.
+    pub viewport: Option<[f64; 4]>,
+    pub picture_round: bool,
+    /// RGBA in encoded colour space and width in fitted short-side units.
+    pub picture_border: Option<[f64; 5]>,
     /// The mask as it stands, its box at a scale of one.
     pub base: StackedMask,
     /// A factor on the box, both ways.
@@ -326,6 +332,9 @@ impl RidingMask {
     /// A mask with no keys, at a scale of one.
     pub fn still(base: StackedMask) -> RidingMask {
         RidingMask {
+            viewport: None,
+            picture_round: false,
+            picture_border: None,
             base,
             scale: 1.0,
             tracks: MaskTracks::default(),
@@ -483,6 +492,9 @@ mod tests {
         };
         assert!(!tracks.is_empty());
         let riding = RidingMask {
+            viewport: None,
+            picture_round: false,
+            picture_border: None,
             base: StackedMask::adding(ShapeMask {
                 width: 5.0,
                 x: 0.1,

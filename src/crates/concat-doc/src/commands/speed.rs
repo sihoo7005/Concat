@@ -50,7 +50,7 @@ pub(crate) fn map_of(item: &Item) -> Option<&TimeMap> {
     }
 }
 
-fn map_mut(item: &mut Item) -> Option<&mut TimeMap> {
+pub(crate) fn map_mut(item: &mut Item) -> Option<&mut TimeMap> {
     match &mut item.content {
         Content::Media(cut) => Some(&mut cut.time),
         Content::Nest(nest) => Some(&mut nest.time),
@@ -162,6 +162,11 @@ fn rescale_keys(item: &mut Item, old: TickLen, new: TickLen) {
         let into = (t - from).get();
         Tick::new(from.get() + rescale(into, new.get(), old.get()).unwrap_or(into))
     };
+    remap_keys(item,at);
+}
+
+/// Remap all animated properties and markers on the item's content axis.
+pub(crate) fn remap_keys(item:&mut Item,at:impl Fn(Tick)->Tick) {
     let each = |a: &mut Animated<f64>| {
         for key in &mut a.keys {
             key.at = at(key.at);
@@ -532,10 +537,10 @@ pub fn speed_graph(item: &Item) -> Option<Vec<SpeedPoint>> {
 impl Ed<'_> {
     /// `setClipSpeed`.
     pub(crate) fn set_speed(
-        &mut self,
-        id: ItemId,
-        speed: Speed,
-        ripple: bool,
+        &mut self,id:ItemId,speed:Speed,ripple:bool,
+    )->Result<(),CommandError>{self.set_speed_inner(id,speed,ripple,false)}
+    pub(crate) fn set_speed_inner(
+        &mut self,id:ItemId,speed:Speed,ripple:bool,group:bool,
     ) -> Result<(), CommandError> {
         let Some(item) = self.d.items.get(id).cloned() else {
             return Ok(());
@@ -562,7 +567,7 @@ impl Ed<'_> {
             return Ok(());
         };
         let map = TimeMap::Linear { src_in, speed };
-        self.retime(id, &item, map, len, ripple)
+        self.retime(id, &item, map, len, ripple,group)
     }
 
     /// `setClipSpeedCurve`.
@@ -598,6 +603,7 @@ impl Ed<'_> {
                 TimeMap::Linear { src_in, speed },
                 item.len,
                 ripple,
+                false,
             );
         };
         let samples = samples(&knots, smooth);
@@ -670,7 +676,7 @@ impl Ed<'_> {
                 points: drawn,
             }),
         };
-        self.retime(id, &item, map, len, ripple)
+        self.retime(id, &item, map, len, ripple,false)
     }
 
     /// Puts a new map and length on an item, its keys keeping their share
@@ -683,6 +689,7 @@ impl Ed<'_> {
         map: TimeMap,
         len: TickLen,
         ripple: bool,
+        group: bool,
     ) -> Result<(), CommandError> {
         let old_end = item.start + item.len;
         let old_len = item.len;
@@ -696,7 +703,9 @@ impl Ed<'_> {
         let new_end = item.start + len;
         let moved = new_end - old_end;
         let covers = !super::place::is_free(self.d, item.lane, item.start, len, &[id]);
-        if ripple || (moved > TickDur::ZERO && covers) {
+        if group {
+            self.group_retime_gap(id,item.lane,item.start,old_end,new_end)?;
+        } else if ripple || (moved > TickDur::ZERO && covers) {
             self.ripple(item.lane, old_end, moved, true, &[id])?;
         }
         Ok(())

@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -47,6 +48,8 @@ import app.concat.editor.api.JobTracker
 import app.concat.editor.api.errorMessage
 import app.concat.editor.api.wasCancelled
 import app.concat.editor.concat
+import app.concat.editor.captionBatch
+import app.concat.editor.captionRevision
 import app.concat.editor.ui.Palette
 import app.concat.editor.ui.components.ToolPanel
 import app.concat.editor.ui.theme.ConcatColors
@@ -57,6 +60,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import org.json.JSONArray
 
 /** The languages offered; null is "find it by ear". */
 val CAPTION_LANGUAGES: List<Pair<String?, Int>> = listOf(
@@ -79,6 +83,9 @@ data class CaptionsUi(
     val fraction: Float = 0f,
     val segments: List<CaptionSegment> = emptyList(),
     val error: String? = null,
+    val rangeStart: String = "",
+    val rangeEnd: String = "",
+    val replaceExisting: Boolean = false,
 )
 
 /**
@@ -92,6 +99,8 @@ class CaptionsViewModel(application: Application, private val path: String) : An
     private val _ui = MutableStateFlow(CaptionsUi())
     val ui: StateFlow<CaptionsUi> = _ui
     private val tracker = JobTracker("captions", ::handle)
+    private var reviewedSnapshot: String? = null
+    private var rangeActive = false
 
     init {
         viewModelScope.launch { api.rawEvents.collect { tracker.offer(it) } }
@@ -126,16 +135,27 @@ class CaptionsViewModel(application: Application, private val path: String) : An
     fun choosePlacement(value: String) = _ui.update { it.copy(placement = value) }
     fun chooseSize(value: String) = _ui.update { it.copy(size = value) }
     fun dismissError() = _ui.update { it.copy(error = null) }
+    fun setRangeStart(value:String) = _ui.update { it.copy(rangeStart=value) }
+    fun setRangeEnd(value:String) = _ui.update { it.copy(rangeEnd=value) }
+    fun setReplaceExisting(value:Boolean) = _ui.update { it.copy(replaceExisting=value) }
 
     fun transcribe() {
         val now = _ui.value
         val clip = now.clipId ?: return
         val model = now.model ?: return
+        val selectedRange = now.rangeStart.isNotBlank() || now.rangeEnd.isNotBlank()
+        val start = now.rangeStart.toDoubleOrNull()
+        val end = now.rangeEnd.toDoubleOrNull()
+        if (selectedRange && (start==null || end==null || !start.isFinite() || !end.isFinite() || start<0 || end<=start)) {
+            _ui.update { it.copy(error="Enter a valid timeline start and end in seconds") }; return
+        }
+        rangeActive=selectedRange
         _ui.update { it.copy(step = CaptionsStep.Hearing, stage = "starting", fraction = 0f, error = null) }
         tracker.expect()
         viewModelScope.launch {
             try {
-                tracker.start(api.captionsTranscribe(path, clip, model, now.language))
+                reviewedSnapshot=if(selectedRange) api.get(path).copy(createdId=null).toString() else null
+                tracker.start(api.captionsTranscribe(path, clip, model, now.language, start, end))
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -174,9 +194,37 @@ class CaptionsViewModel(application: Application, private val path: String) : An
         val clip = now.clipId ?: return
         val segments = now.segments.filter { it.text.isNotBlank() }
         if (segments.isEmpty()) return
-        editor.edit(t(R.string.captions_captions)) { api.captionsPlace(path, clip, segments, now.placement, now.size) }
-        _ui.update { it.copy(step = CaptionsStep.Setup, segments = emptyList()) }
-        done()
+        editor.edit(t(R.string.captions_captions), completion={ success ->
+            if(success) { _ui.update { it.copy(step = CaptionsStep.Setup, segments = emptyList()) }; done() }
+        }) {
+            if (!rangeActive) api.captionsPlace(path, clip, segments, now.placement, now.size)
+            else {
+                val before=api.get(path)
+                require(before.copy(createdId=null).toString()==reviewedSnapshot) { "Project changed; transcribe the range again" }
+                val track=before.tracks.firstOrNull { it.captions!=null && !it.locked } ?: error("Choose an unlocked caption track")
+                val occupied=before.clips.filter { it.trackId==track.id }
+                val operations=JSONArray()
+                val usable=segments.filter { it.start.isFinite() && it.end.isFinite() && it.end-it.start>=0.04 }
+                require(usable.isNotEmpty()) { "No valid captions to place" }
+                val overlaps=occupied.filter { old->usable.any { it.start<old.end && it.end>old.start } }
+                if(now.replaceExisting) {
+                    val start=now.rangeStart.toDouble();val end=now.rangeEnd.toDouble()
+                    require(overlaps.all { it.start>=start && it.end<=end }) { "A caption crosses the selected range; adjust the range first" }
+                    overlaps.forEach { operations.put(JSONObject().put("action","delete").put("clipId",it.id)) }
+                }
+                for (segment in usable) if(now.replaceExisting || occupied.none { it.start<segment.end && it.end>segment.start }) {
+                    operations.put(JSONObject().put("action","add").put("trackId",track.id).put("start",segment.start).put("end",segment.end).put("text",segment.text))
+                }
+                require(operations.length()>0) { "No empty caption intervals to fill" }
+                val plan=captionBatch(before,operations)
+                val after=api.apply(path,plan.command)
+                if(!plan.verify(after)) {
+                    if(captionRevision(editor.mcpSession,before)!=captionRevision(editor.mcpSession,after)) api.undo(path)
+                    error("Caption placement failed; no unverified edit was kept")
+                }
+                after
+            }
+        }
     }
 }
 
@@ -204,7 +252,8 @@ fun CaptionsSheet(captions: CaptionsViewModel, editor: EditorViewModel, preferCl
     }
     LaunchedEffect(models.info.transcribers) {
         if (ui.model == null || models.info.transcribers.none { it.id == ui.model && it.downloaded }) {
-            models.info.transcribers.firstOrNull { it.downloaded }?.let { captions.chooseModel(it.id) }
+            (models.info.transcribers.lastOrNull { it.downloaded && it.id.startsWith("large-v3-turbo") }
+                ?: models.info.transcribers.firstOrNull { it.downloaded })?.let { captions.chooseModel(it.id) }
         }
     }
 
@@ -229,6 +278,9 @@ fun CaptionsSheet(captions: CaptionsViewModel, editor: EditorViewModel, preferCl
                         }, captions::chooseClip)
                     }
                     SectionLabel(stringResource(R.string.phoneCaptions_speechModel))
+                    OutlinedTextField(value=ui.rangeStart,onValueChange=captions::setRangeStart,label={Text("Range start (timeline seconds; optional)")},singleLine=true,modifier=Modifier.fillMaxWidth())
+                    OutlinedTextField(value=ui.rangeEnd,onValueChange=captions::setRangeEnd,label={Text("Range end (timeline seconds; optional)")},singleLine=true,modifier=Modifier.fillMaxWidth())
+                    Row(verticalAlignment=Alignment.CenterVertically) { Checkbox(checked=ui.replaceExisting,onCheckedChange=captions::setReplaceExisting); Text("Replace overlapping captions in range") }
                     ModelPicker(models.info.transcribers, ui.model, models.downloads, { captions.chooseModel(it.id) }, store::download)
                     val englishOnly = models.info.transcribers.firstOrNull { it.id == ui.model }?.englishOnly == true
                     if (!englishOnly) {

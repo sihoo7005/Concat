@@ -66,7 +66,7 @@ use concat_doc::Tick;
 use concat_doc::model::{
     Animated, Content, Cover, Ease, Effect, Entry, Item, ItemId, Key, Lane, LaneId, Mask, MaskMode,
     MaskShape, MaskSource, Media, MediaId, MediaKind, Model, Motion, Sequence, SequenceId, Take,
-    TimeMap,
+    TimeMap, TimeCurve,
 };
 use serde_json::{Map, Value, json};
 
@@ -116,6 +116,7 @@ pub(crate) fn project(document: &Model) -> Value {
             .map(|(id, media)| bin_item(id, media))
             .collect(),
     );
+    out.insert("fontFamilies".into(), json!(document.fonts.iter().map(|font| &font.family).collect::<Vec<_>>()));
     if let Some(cover) = cover(document) {
         out.insert("cover".into(), cover);
     }
@@ -126,6 +127,7 @@ fn timeline(document: &Model, id: SequenceId, sequence: &Sequence, showing: bool
     let mut out = Map::new();
     out.insert("id".into(), json!(id.to_string()));
     out.insert("name".into(), json!(sequence.name));
+    out.insert("rippleMode".into(),json!(sequence.ripple_mode));
     out.insert(
         "video".into(),
         serde_json::to_value(wire::VideoSettings::of(&sequence.frame)).unwrap_or_default(),
@@ -158,6 +160,9 @@ fn track(id: LaneId, lane: &Lane) -> Value {
         "id": id.to_string(),
         "visible": lane.visible,
         "muted": lane.muted,
+        "name": lane.name,
+        "locked": lane.locked,
+        "rippleGroup": lane.ripple_group,
     });
     if let Some(look) = &lane.captions {
         out["captions"] = serde_json::to_value(wire::CaptionLook {
@@ -226,6 +231,28 @@ fn clip(document: &Model, id: ItemId, item: &Item) -> Value {
     match &item.content {
         Content::Media(cut) => {
             put("mediaId", json!(cut.media.to_string()));
+            let point = |p: &concat_doc::model::TimePoint| json!({"at":(p.at-item.offset).display_seconds(),"source":p.source.display_seconds()});
+            let time_map = match &cut.time {
+                TimeMap::Linear { .. } => item.window_end().and_then(|end| Some(json!([
+                    {"at":0.0,"source":cut.time.source_of(item.offset)?.display_seconds()},
+                    {"at":item.len.dur().display_seconds(),"source":cut.time.source_of(end)?.display_seconds()}
+                ]))),
+                TimeMap::Keyed { first, rest, .. } => {
+                    let mut points = vec![point(first)];
+                    for (curve, next) in rest {
+                        let mut p = point(next);
+                        match curve {
+                            TimeCurve::Linear => {},
+                            TimeCurve::Smooth { leave, arrive } => { p["leave"] = json!(leave.display()); p["arrive"] = json!(arrive.display()); },
+                            TimeCurve::Unknown(_) => { points.clear(); break; }
+                        }
+                        points.push(p);
+                    }
+                    if points.is_empty() { None } else { Some(json!(points)) }
+                },
+                TimeMap::Unknown(_) => None,
+            };
+            if let Some(map) = time_map { put("sourceTimeMap", map); }
             if name.is_empty()
                 && let Some(media) = document.media.get(cut.media)
             {
@@ -268,6 +295,8 @@ fn clip(document: &Model, id: ItemId, item: &Item) -> Value {
     put("offsetX", json!(picture.offset_x.value));
     put("offsetY", json!(picture.offset_y.value));
     put("rotation", json!(picture.rotation.value));
+    put("stretchX", json!(picture.stretch_x.value));
+    put("stretchY", json!(picture.stretch_y.value));
     put("opacity", json!(picture.opacity.value));
     put("muted", json!(item.sound.muted));
     put("flipH", json!(picture.flip_h));

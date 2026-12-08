@@ -4,6 +4,10 @@
 package app.concat.editor.ui.editor
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import app.concat.editor.R
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.border
@@ -27,6 +31,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.unit.sp
+import app.concat.editor.styleEquals
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,6 +62,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
+import org.json.JSONArray
+import app.concat.editor.validStyleColour
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,6 +80,7 @@ import app.concat.editor.ui.components.GhostButton
 import app.concat.editor.ui.components.PanelLabel
 import app.concat.editor.ui.components.ToolPanel
 import app.concat.editor.ui.components.ValueSlider
+import app.concat.editor.ui.components.waveRail
 import app.concat.editor.ui.icons.ConcatIcons
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
@@ -111,19 +134,21 @@ private fun roundSpeed(value: Double) = (value * 100).toInt() / 100.0
 
 /** The clip's gain, 0 to 200%. */
 @Composable
-fun VolumePanel(clip: Clip, onApply: (Double) -> Unit, onMute: () -> Unit, onClose: () -> Unit) {
-    var value by remember(clip.id) { mutableFloatStateOf(clip.volume.toFloat()) }
+fun VolumePanel(clip: Clip, position:Double, onApply: (Double) -> Unit, onMute: () -> Unit, onClose: () -> Unit) {
+    val sampled=clip.evaluated("volume",clip.atFraction(position),clip.volume).toFloat()
+    var value by remember(clip.id) { mutableFloatStateOf(sampled) }
+    LaunchedEffect(sampled) { value=sampled }
     ToolPanel(stringResource(R.string.phoneCommon_volume), onClose = onClose, onConfirm = onClose) {
         ValueSlider(stringResource(R.string.phoneCommon_volume), value, 0f..2f, { "${(it * 100).toInt()}%" }, onChange = { value = it }, onDone = { onApply(value.toDouble()) })
         Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
             for (preset in listOf(0.0, 0.5, 1.0, 1.5, 2.0)) {
-                ChoiceChip("${(preset * 100).toInt()}%", selected = abs(clip.volume - preset) < 1e-3, onClick = {
+                ChoiceChip("${(preset * 100).toInt()}%", selected = abs(value - preset.toFloat()) < 1e-3, onClick = {
                     value = preset.toFloat()
                     onApply(preset)
                 })
             }
         }
-        if (clip.kind == ClipKind.Video) {
+        if (clip.kind.hasSound) {
             ChoiceChip(stringResource(if (clip.muted) R.string.phonePanels_mutedTap else R.string.phonePanels_muteClip), selected = clip.muted, onClick = onMute)
         }
     }
@@ -131,8 +156,10 @@ fun VolumePanel(clip: Clip, onApply: (Double) -> Unit, onMute: () -> Unit, onClo
 
 /** How see-through a picture or title is. */
 @Composable
-fun OpacityPanel(clip: Clip, onApply: (Double) -> Unit, onClose: () -> Unit) {
-    var value by remember(clip.id) { mutableFloatStateOf(clip.opacity.toFloat()) }
+fun OpacityPanel(clip: Clip, position:Double, onApply: (Double) -> Unit, onClose: () -> Unit) {
+    val sampled=clip.evaluated("opacity",clip.atFraction(position),clip.opacity).toFloat()
+    var value by remember(clip.id) { mutableFloatStateOf(sampled) }
+    LaunchedEffect(sampled){value=sampled}
     ToolPanel(stringResource(R.string.common_opacity), onClose = onClose, onConfirm = onClose) {
         ValueSlider(stringResource(R.string.common_opacity), value, 0f..1f, { "${(it * 100).toInt()}%" }, onChange = { value = it }, onDone = { onApply(value.toDouble()) })
     }
@@ -153,7 +180,8 @@ fun FadePanel(clip: Clip, onApply: (Double, Double) -> Unit, onClose: () -> Unit
 val TEXT_COLOURS = listOf("#ffffff", "#000000", "#cbf53f", "#ffd60a", "#ff9f0a", "#ff375f", "#bf5af2", "#0a84ff", "#30d158")
 
 fun colourOf(hex: String): Color = try {
-    Color(android.graphics.Color.parseColor(hex))
+    val androidHex=if(hex.length==9 && hex.startsWith("#")) "#"+hex.takeLast(2)+hex.substring(1,7) else hex
+    Color(android.graphics.Color.parseColor(androidHex))
 } catch (_: Exception) {
     Color.White
 }
@@ -162,33 +190,181 @@ fun colourOf(hex: String): Color = try {
  * A title's words and look: a new one (at the playhead) or [existing]
  * restyled. The words in a field that takes the keyboard at once.
  */
+private class TextDraft(val existing: Clip?) {
+    val style=existing?.text
+    val content: String get() = input.text
+    var input by mutableStateOf(TextFieldValue(style?.optString("content") ?: ""))
+    var runs by mutableStateOf(JSONArray(style?.optJSONArray("runs")?.toString() ?: "[]"))
+    var bg by mutableStateOf(style?.optString("background") ?: "")
+    var stroke by mutableStateOf(style?.optString("strokeColor","#ffffff") ?: "#ffffff")
+    var outline by mutableFloatStateOf((style?.optDouble("strokeWidth",0.0) ?: 0.0).toFloat())
+    var px by mutableFloatStateOf((style?.optDouble("backgroundPaddingX",0.0315) ?: 0.0315).toFloat())
+    var py by mutableFloatStateOf((style?.optDouble("backgroundPaddingY",0.018) ?: 0.018).toFloat())
+    var radius by mutableFloatStateOf((style?.optDouble("backgroundRadius",0.0135) ?: 0.0135).toFloat())
+    var shadow by mutableStateOf(style?.optBoolean("shadow",true) ?: true)
+    var family by mutableStateOf(style?.optString("fontFamily","Hanken Grotesk") ?: "Hanken Grotesk")
+    var scale by mutableFloatStateOf((existing?.scale ?: 1.0).toFloat())
+    var x by mutableFloatStateOf((existing?.offsetX ?: 0.0).toFloat())
+    var y by mutableFloatStateOf((existing?.offsetY ?: 0.0).toFloat())
+    var rangeColor by mutableStateOf("#ff5555")
+    var rangeStroke by mutableStateOf("#000000")
+    var rangeSize by mutableFloatStateOf(1f)
+    var rangeWeight by mutableFloatStateOf(700f)
+    var problem by mutableStateOf("")
+    var motion by mutableStateOf<JSONObject?>(null)
+    var wave by mutableStateOf(clipWave(existing))
+    var targets by mutableStateOf(setOf<String>())
+    var pickTargets by mutableStateOf(false)
+    var pickFamily by mutableStateOf(false)
+    var tab by mutableStateOf("Text")
+    var saving by mutableStateOf(false)
+    var applyPlacement by mutableStateOf(false)
+    var selectedRange by mutableStateOf(androidx.compose.ui.text.TextRange.Zero)
+    var size by mutableFloatStateOf((style?.optDouble("fontSize", 0.07) ?: 0.07).toFloat())
+    var colour by mutableStateOf(style?.optString("color", "#ffffff") ?: "#ffffff")
+    var weight by mutableStateOf(style?.optDouble("fontWeight", 700.0) ?: 700.0)
+    fun applyRange(patch:JSONObject?) {
+        val selection=if(input.selection.collapsed) selectedRange else input.selection
+        val a=content.codePointCount(0,selection.min.coerceIn(0,content.length))
+        val b=content.codePointCount(0,selection.max.coerceIn(0,content.length))
+        if(a>=b) { problem="Select the characters to style"; return }
+        runs=editTextRuns(runs,a,b,patch)
+        problem=""
+    }
+    fun currentExtra()=JSONObject().put("background",bg).put("strokeColor",stroke).put("strokeWidth",outline.toDouble())
+        .put("backgroundPaddingX",px.toDouble()).put("backgroundPaddingY",py.toDouble()).put("backgroundRadius",radius.toDouble())
+        .put("shadow",shadow).put("fontFamily",family).put("runs",runs)
+    fun loadStyle(c:TextStyleClipboard) {
+        val s=c.style
+        colour=s.optString("color",colour); size=s.optDouble("fontSize",size.toDouble()).toFloat(); weight=s.optDouble("fontWeight",weight)
+        bg=s.optString("background",bg); stroke=s.optString("strokeColor",stroke); outline=s.optDouble("strokeWidth",outline.toDouble()).toFloat()
+        px=s.optDouble("backgroundPaddingX",px.toDouble()).toFloat(); py=s.optDouble("backgroundPaddingY",py.toDouble()).toFloat(); radius=s.optDouble("backgroundRadius",radius.toDouble()).toFloat()
+        shadow=s.optBoolean("shadow",shadow); family=s.optString("fontFamily",family)
+        scale=c.scale.toFloat(); x=c.x.toFloat(); y=c.y.toFloat()
+        motion=c.motion?.let { JSONObject(it.toString()) } ?: JSONObject().put("in",JSONObject.NULL).put("out",JSONObject.NULL).put("loop",JSONObject.NULL)
+    }
+    fun valid(): Boolean = content.isNotBlank() && validStyleColour(colour) && validStyleColour(stroke) &&
+        (bg.isEmpty() || validStyleColour(bg)) && family.isNotBlank() && family.length<=100
+    fun draft(): JSONObject {
+        val result=JSONObject(style?.toString()?:"{}").put("content",content)
+            .put("fontSize",size.toDouble()).put("color",colour).put("fontWeight",weight)
+        val extra=currentExtra()
+        for(key in extra.keys()) result.put(key,extra.get(key))
+        return result
+    }
+}
+
 @Composable
-fun TextPanel(
+internal fun TextPanel(
     existing: Clip?,
-    onSave: (content: String, size: Double, colour: String, weight: Double) -> Unit,
+    onSave: (String, Double, String, Double, JSONObject, Double, Double, Double, List<String>, JSONObject?, JSONObject?, Boolean, (Boolean)->Unit) -> Unit,
     onClose: () -> Unit,
     caption: Boolean = false,
+    fonts: List<String> = emptyList(),
+    importedFont: String? = null,
+    libraryFonts: List<String> = emptyList(),
+    fontImportSerial: Int = 0,
+    onDraft: ((JSONObject,Double,Double,Double,JSONObject?,JSONObject?)->Unit)? = null,
+    draftEnabled: Boolean = true,
+    onImportFont: () -> Unit = {},
+    captionTargets: List<Clip> = emptyList(),
+    clipboard: TextStyleClipboard? = null,
+    onCopyStyle: (TextStyleClipboard) -> Unit = {},
 ) {
-    val style = existing?.text
-    var content by remember(existing?.id) { mutableStateOf(style?.optString("content") ?: "") }
-    // The document's size is a fraction of the frame's height.
-    var size by remember(existing?.id) { mutableFloatStateOf((style?.optDouble("fontSize", 0.07) ?: 0.07).toFloat()) }
-    var colour by remember(existing?.id) { mutableStateOf(style?.optString("color", "#ffffff") ?: "#ffffff") }
-    var weight by remember(existing?.id) { mutableStateOf(style?.optDouble("fontWeight", 700.0) ?: 700.0) }
-    val focus = remember { FocusRequester() }
-    LaunchedEffect(existing?.id) { if (existing == null) focus.requestFocus() }
-    fun save() {
-        if (content.isNotBlank()) onSave(content.trim(), size.toDouble(), colour, weight)
-        onClose()
+    val d=remember(existing?.id) { TextDraft(existing) }
+    var seenImport by remember(existing?.id) { mutableStateOf(fontImportSerial) }
+    LaunchedEffect(fontImportSerial) {
+        if(importedFont!=null && fontImportSerial!=seenImport) {
+            d.family=importedFont
+            seenImport=fontImportSerial
+        }
     }
+    val focus=remember(existing?.id) { FocusRequester() }
+    LaunchedEffect(existing?.id) { if(existing==null && d.tab=="Text") focus.requestFocus() }
+    fun save() {
+        if(d.saving) return
+        if(!d.valid()) { d.problem=if(d.content.isBlank()) "Enter text" else "Invalid colour or font family"; return }
+        d.saving=true
+        d.problem=""
+        onSave(d.content,d.size.toDouble(),d.colour,d.weight,d.currentExtra(),d.scale.toDouble(),d.x.toDouble(),d.y.toDouble(),d.targets.toList(),d.motion,d.wave,d.applyPlacement) { ok ->
+            d.saving=false
+            if(ok) onClose() else d.problem="Save failed. Your edits are still here."
+        }
+    }
+    val draftKey=d.draft().toString()
+    val motionKey=d.motion?.toString()
+    val waveKey=d.wave?.toString()
+    LaunchedEffect(draftEnabled,draftKey,d.scale,d.x,d.y,motionKey,waveKey) {
+        if(draftEnabled && d.valid() && !d.saving) {
+            delay(80)
+            onDraft?.invoke(JSONObject(draftKey),d.scale.toDouble(),d.x.toDouble(),d.y.toDouble(),motionKey?.let(::JSONObject),waveKey?.let(::JSONObject))
+        }
+    }
+    ToolPanel(stringResource(if(existing==null) R.string.phonePanels_addText else if(caption) R.string.phonePanels_caption else R.string.common_text),
+        onClose={if(!d.saving) onClose()},onConfirm=::save,scroll=false) {
+        d.Tabs()
+        if(d.saving) PanelLabel("Saving…")
+        if(d.problem.isNotEmpty()) PanelLabel(d.problem)
+        if(caption) PanelLabel(if(d.targets.isEmpty()) "Selected caption only" else "Apply style to ${d.targets.size+1} captions")
+        androidx.compose.runtime.key(d.tab) {
+            Column(Modifier.weight(1f,fill=true).fillMaxWidth().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(Spacing.md)) {
+                d.TabContent(focus,captionTargets,clipboard,onCopyStyle,onImportFont)
+            }
+        }
+    }
+    if(d.pickFamily) FontChoiceDialog((fonts+d.family).distinct(),libraryFonts,d.family,{d.pickFamily=false},{d.family=it;d.pickFamily=false})
+    if(d.pickTargets) CaptionTargetsDialog(captionTargets,d.targets,{d.pickTargets=false},{d.targets=it;d.pickTargets=false})
+}
 
-    ToolPanel(stringResource(if (existing == null) R.string.phonePanels_addText else if (caption) R.string.phonePanels_caption else R.string.common_text), onClose = onClose, onConfirm = ::save) {
-        if (caption) PanelLabel(stringResource(R.string.phonePanels_captionNote))
+@Composable
+private fun TextDraft.Tabs() {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+        listOf("Text","Font","Style","Characters","Layout","Motion").forEach { name ->
+            ChoiceChip(name,tab==name,{tab=name},enabled=!saving)
+        }
+    }
+}
+
+@Composable
+private fun TextDraft.TabContent(focus: FocusRequester, captionTargets: List<Clip>, clipboard: TextStyleClipboard?, onCopyStyle: (TextStyleClipboard)->Unit, onImportFont: ()->Unit) {
+    when(tab) {
+        "Text" -> { Words(focus); TextTab(captionTargets,clipboard,onCopyStyle) }
+        "Font" -> FontTab(onImportFont)
+        "Style" -> StyleTab()
+        "Characters" -> { Words(focus); CharacterTab() }
+        "Layout" -> LayoutTab()
+        "Motion" -> MotionTab()
+    }
+}
+
+@Composable
+private fun TextDraft.Words(focus: FocusRequester) {
         BasicTextField(
-            value = content,
-            onValueChange = { content = it },
-            textStyle = ConcatType.title.copy(color = ConcatColors.fg),
+            value = input,
+            onValueChange = {
+                if(it.text!=input.text) { runs=remapTextRuns(input.text,it.text,runs); selectedRange=androidx.compose.ui.text.TextRange.Zero }
+                if(!it.selection.collapsed) selectedRange=it.selection
+                input=it
+            },
+            textStyle = ConcatType.title.copy(color = colourOf(colour),fontWeight=FontWeight(weight.toInt().coerceIn(100,900))),
             cursorBrush = SolidColor(ConcatColors.accent),
+            visualTransformation=VisualTransformation { value ->
+                val annotated=AnnotatedString.Builder(value.text)
+                val count=value.text.codePointCount(0,value.text.length)
+                for(i in 0 until runs.length()) {
+                    val r=runs.getJSONObject(i)
+                    val a=r.optInt("start").coerceIn(0,count)
+                    val b=r.optInt("end").coerceIn(a,count)
+                    if(a<b) annotated.addStyle(SpanStyle(
+                        color=if(!r.isNull("color")) colourOf(r.optString("color")) else Color.Unspecified,
+                        fontSize=if(!r.isNull("fontScale")) (17*r.optDouble("fontScale")).sp else androidx.compose.ui.unit.TextUnit.Unspecified,
+                        fontWeight=if(!r.isNull("fontWeight")) FontWeight(r.optDouble("fontWeight").toInt().coerceIn(100,900)) else null,
+                        fontStyle=if(!r.isNull("italic")) if(r.optBoolean("italic")) FontStyle.Italic else FontStyle.Normal else null,
+                        textDecoration=when { r.optBoolean("underline") && r.optBoolean("strikethrough")->TextDecoration.combine(listOf(TextDecoration.Underline,TextDecoration.LineThrough)); r.optBoolean("underline")->TextDecoration.Underline; r.optBoolean("strikethrough")->TextDecoration.LineThrough; else->null },
+                    ),value.text.offsetByCodePoints(0,a),value.text.offsetByCodePoints(0,b))
+                }
+                TransformedText(annotated.toAnnotatedString(),OffsetMapping.Identity)
+            },
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             maxLines = 4,
             modifier = Modifier.fillMaxWidth().focusRequester(focus),
@@ -202,6 +378,10 @@ fun TextPanel(
                 }
             },
         )
+}
+
+@Composable
+private fun TextDraft.StyleTab() {
         Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
             ChoiceChip(stringResource(R.string.textPanel_regular), selected = weight < 600, onClick = { weight = 400.0 })
             ChoiceChip(stringResource(R.string.textPanel_bold), selected = weight >= 600 && weight < 800, onClick = { weight = 700.0 })
@@ -221,7 +401,102 @@ fun TextPanel(
                 )
             }
         }
-    }
+        Row(horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+            ChoiceChip("Basic",selected=false,onClick={ bg="#000000b3"; colour="#ffffff"; weight=600.0; size=0.038456f; outline=0f; px=0.018f; py=0.004f; radius=0f; motion=JSONObject().put("in",JSONObject().put("kind","zoom-in").put("seconds",0.05)).put("out",JSONObject.NULL).put("loop",JSONObject.NULL) })
+            ChoiceChip("Emphasis",selected=false,onClick={ bg=""; colour="#ff8a00"; weight=800.0; size=0.052f; stroke="#ffffff"; outline=0.004f })
+        }
+        Row(horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+            ChoiceChip("Title",false,{bg="";colour="#ffffff";weight=900.0;size=0.08f;outline=0.004f;stroke="#000000";y=-0.37f})
+            ChoiceChip("Description",false,{bg="#000000b3";colour="#ffffff";weight=600.0;size=0.035f;outline=0f;y=0.4f})
+        }
+
+        RgbaField("Text colour",colour,{colour=it})
+        RgbaField("Background (empty = none)",bg,{bg=it},allowEmpty=true)
+        RgbaField("Outline colour",stroke,{stroke=it})
+        ValueSlider("Outline",outline,0f..0.03f,{ "%.3f".format(it) },onChange={outline=it})
+        ValueSlider("Background X padding",px,0f..0.10f,{ "%.3f".format(it) },onChange={px=it})
+        ValueSlider("Background Y padding",py,0f..0.10f,{ "%.3f".format(it) },onChange={py=it})
+        ValueSlider("Background radius",radius,0f..0.10f,{ "%.3f".format(it) },onChange={radius=it})
+        ChoiceChip("Shadow",selected=shadow,onClick={shadow=!shadow})
+
+}
+
+@Composable
+private fun TextDraft.TextTab(captionTargets: List<Clip>, clipboard: TextStyleClipboard?, onCopyStyle: (TextStyleClipboard)->Unit) {
+        Row(horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+            ChoiceChip("Copy style",false,{
+                onCopyStyle(TextStyleClipboard(currentExtra().put("color",colour).put("fontSize",size.toDouble()).put("fontWeight",weight).apply{remove("runs")},scale.toDouble(),x.toDouble(),y.toDouble(),motion?:existing?.motion))
+            })
+            ChoiceChip("Paste style",false,{clipboard?.let{loadStyle(it)}},enabled=clipboard!=null)
+        }
+        if(existing!=null && captionTargets.isNotEmpty()) ChoiceChip("Apply to other captions (${targets.size})",targets.isNotEmpty(),{pickTargets=true})
+        if(targets.isNotEmpty()) ChoiceChip("Also copy placement",applyPlacement,{applyPlacement=!applyPlacement})
+
+}
+
+@Composable
+private fun TextDraft.FontTab(onImportFont: ()->Unit) {
+        Row(horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+            ChoiceChip("Choose font",false,{pickFamily=true})
+            ChoiceChip("Import font",false,onImportFont)
+        }
+        StyleField("Font family",family,{family=it})
+
+}
+
+@Composable
+private fun TextDraft.CharacterTab() {
+        PanelLabel("Select characters in the text field, then apply one property at a time")
+        PanelLabel(if(selectedRange.collapsed) "No saved selection" else "Selected: "+content.substring(selectedRange.min.coerceIn(0,content.length),selectedRange.max.coerceIn(0,content.length)))
+        ChoiceChip("Clear selection",false,{selectedRange=androidx.compose.ui.text.TextRange.Zero;input=input.copy(selection=androidx.compose.ui.text.TextRange(input.selection.end))})
+        RgbaField("Selected character colour",rangeColor,{rangeColor=it})
+        RgbaField("Selected character outline",rangeStroke,{rangeStroke=it})
+        Row(horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+            ChoiceChip("Apply colour",false,{if(validStyleColour(rangeColor))applyRange(JSONObject().put("color",rangeColor)) else problem="Invalid colour"})
+            ChoiceChip("Apply outline",false,{if(validStyleColour(rangeStroke))applyRange(JSONObject().put("strokeColor",rangeStroke)) else problem="Invalid colour"})
+        }
+        ValueSlider("Character size",rangeSize,0.25f..4f,{"%.2fx".format(it)},onChange={rangeSize=it})
+        ValueSlider("Character weight",rangeWeight,100f..900f,{"%d".format(it.toInt())},onChange={rangeWeight=it})
+        Row(horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+            ChoiceChip("Apply size",false,{applyRange(JSONObject().put("fontScale",rangeSize.toDouble()))})
+            ChoiceChip("Apply weight",false,{applyRange(JSONObject().put("fontWeight",rangeWeight.toDouble()))})
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+            ChoiceChip("Italic",false,{applyRange(JSONObject().put("italic",true))})
+            ChoiceChip("Underline",false,{applyRange(JSONObject().put("underline",true))})
+            ChoiceChip("Strike",false,{applyRange(JSONObject().put("strikethrough",true))})
+            ChoiceChip("Regular",false,{applyRange(JSONObject().put("italic",false).put("underline",false).put("strikethrough",false))})
+        }
+        Row(horizontalArrangement=Arrangement.spacedBy(Spacing.sm)) {
+            ChoiceChip("Clear selected",false,{applyRange(null)})
+            ChoiceChip("Clear all ("+runs.length()+")",false,{runs=JSONArray()})
+        }
+
+}
+
+@Composable
+private fun TextDraft.LayoutTab() {
+        if(existing==null || existing.keys.keys.none { it in setOf("scale","offsetX","offsetY","rotation") }) {
+            ValueSlider("Scale",scale,0.1f..8f,{"%.3f".format(it)},onChange={scale=it})
+            ValueSlider("Position X",x,-2f..2f,{"%.3f".format(it)},onChange={x=it})
+            ValueSlider("Position Y",y,-2f..2f,{"%.3f".format(it)},onChange={y=it})
+        }
+        else PanelLabel("Placement has keyframes. Edit them in the timeline.")
+
+}
+
+@Composable
+private fun TextDraft.MotionTab() {
+    MotionControls(motion?:existing?.motion,existing?.duration?:3.0,{motion=it},wave={WaveControls(wave,true){next,_->wave=next}},scrollBody=false)
+}
+
+@Composable
+internal fun StyleField(label: String,value: String,onChange: (String)->Unit) {
+    PanelLabel(label)
+    BasicTextField(value=value,onValueChange=onChange,singleLine=true,
+        textStyle=ConcatType.title.copy(color=ConcatColors.fg),
+        cursorBrush=SolidColor(ConcatColors.accent),
+        modifier=Modifier.fillMaxWidth().background(ConcatColors.launchField,RoundedCornerShape(Radii.md)).padding(10.dp))
 }
 
 /**
@@ -243,14 +518,14 @@ fun PackagePanel(
     val clip = editorUi.view?.clip(editorUi.selected)
     val kinds = shelf.kinds(clip)
     LaunchedEffect(Unit) { catalogue.load() }
-    val offered = state.packages.filter { it.kind in kinds }
+    val offered = state.packages.filter { it.kind in kinds && it.id!=WAVE_ID }
     // The chain's links this shelf owns, as (field, index, link).
     val links = clip?.let { c ->
         buildList {
             if ("audio" in kinds) c.filters.forEachIndexed { i, link -> add(Triple("filters", i, link)) }
             c.videoEffects.forEachIndexed { i, link ->
                 val kind = catalogue.find(link.id)?.kind
-                if (c.kind == ClipKind.Transition || kind in kinds || (kind == null && "effect" in kinds)) add(Triple("videoEffects", i, link))
+                if (link.id!=WAVE_ID && (c.kind == ClipKind.Transition || kind in kinds || (kind == null && "effect" in kinds))) add(Triple("videoEffects", i, link))
             }
         }
     }.orEmpty()
@@ -315,19 +590,22 @@ private fun LinkStrength(
     editor: EditorViewModel,
 ) {
     var value by remember(clip.id, field, index, link.id) { mutableFloatStateOf((link.params[knob.key] ?: knob.default).toFloat()) }
+    LaunchedEffect(link.raw.toString()){value=(link.params[knob.key]?:knob.default).toFloat()}
     val low = knob.min.toFloat()
     val high = knob.max.toFloat().coerceAtLeast(low + 1e-3f)
+    val rail=if(pkg.id==WAVE_ID)waveRail(knob.key)else null
     Column(Modifier.padding(horizontal = Spacing.lg)) {
         ValueSlider(
             // The effect's name says what its strength is; another knob is named after it.
             if (knob.key == pkg.intensity) pkg.name else "${pkg.name} ${knob.label.lowercase()}",
             value,
-            low..high,
+            rail?.range?:low..high,
             { if (knob.type == "int" || knob.step >= 1) "%.0f%s".format(it, knob.unit) else "%.2f%s".format(it, knob.unit) },
             onChange = {
                 value = it
-                editor.setLink(clip.id, field, index, link.withParam(knob.key, it.toDouble()))
+                editor.setLink(clip.id, field, index, link.withParam(knob.key, it.toDouble()),false)
             },
+            rail=rail,numericRange=low..high,onDone={editor.setLink(clip.id,field,index,link.withParam(knob.key,value.toDouble()),true)},
         )
     }
 }

@@ -154,6 +154,7 @@ struct Placed<'a> {
     flip_v: bool,
     weigh: Weighing<'a>,
     aligned: bool,
+    viewport: [u32;4],
 }
 
 impl<'a> Placed<'a> {
@@ -179,10 +180,12 @@ impl<'a> Placed<'a> {
         let weigh = Weighing {
             plain: layer.blend == Blend::Normal
                 && shading.scale == 1.0
-                && shading.offset == [0.0; 3],
+                && shading.offset == [0.0; 3]
+                && layer.picture_border.is_none(),
             shading,
             mask: layer.mask.as_deref(),
             shape: layer.shape_uniform(&geometry),
+            border: layer.border_uniform(),
             stack: layer.stack_uniform(&geometry),
             opacity,
             blend: layer.blend,
@@ -195,6 +198,7 @@ impl<'a> Placed<'a> {
             flip_v,
             weigh,
             aligned,
+            viewport: layer.viewport_pixels(plan.width,plan.height),
         })
     }
 }
@@ -211,7 +215,7 @@ fn draw_band(band: &mut [u8], top: u32, width: u32, layers: &[Placed<'_>]) {
     };
     for layer in layers {
         if layer.aligned {
-            blend_aligned(&mut band, &layer.picture, &layer.geometry, &layer.weigh);
+            blend_aligned(&mut band, &layer.picture, &layer.geometry, &layer.weigh, layer.viewport);
         } else {
             blend_transformed(
                 &mut band,
@@ -220,6 +224,7 @@ fn draw_band(band: &mut [u8], top: u32, width: u32, layers: &[Placed<'_>]) {
                 layer.flip_h,
                 layer.flip_v,
                 &layer.weigh,
+                layer.viewport,
             );
         }
     }
@@ -264,6 +269,7 @@ struct Weighing<'a> {
     shading: Shading,
     mask: Option<&'a Frame>,
     shape: MaskUniform,
+    border: ([f32; 4],f32),
     /// The masks a mask pass draws on the GPU, evaluated per pixel here.
     stack: Option<StackUniform>,
     opacity: f32,
@@ -286,7 +292,12 @@ impl Weighing<'_> {
             );
             alpha *= sample_bilinear(mask, mx, my)[3] / 255.0;
         }
-        alpha *= mask::coverage(&self.shape, u, v);
+        let outer = mask::coverage(&self.shape, u, v);
+        alpha *= outer;
+        let (border, thickness) = self.border;
+        let border_mix = if thickness > 0.0 && outer > 0.0 {
+            (1.0 - mask::coverage_grown(&self.shape,u,v,-thickness)/outer).clamp(0.0,1.0)*border[3]
+        } else { 0.0 };
         if let Some(stack) = &self.stack {
             alpha *= mask::stack_coverage(stack, u, v);
         }
@@ -311,7 +322,8 @@ impl Weighing<'_> {
         let coverage = f32::from(under[3]) / 255.0;
         let covered = alpha + coverage * (1.0 - alpha);
         for channel in 0..3 {
-            let colour = self.shading.colour(channel, linear(sample[channel]));
+            let light = linear(sample[channel])*(1.0-border_mix) + border[channel]*border_mix;
+            let colour = self.shading.colour(channel, light);
             let ground = linear(f32::from(under[channel])) * coverage;
             under[channel] = encoded(mix(self.blend, colour, ground, alpha) / covered);
         }
@@ -418,6 +430,7 @@ fn blend_transformed(
     flip_h: bool,
     flip_v: bool,
     weigh: &Weighing<'_>,
+    viewport: [u32;4],
 ) {
     let (scale_x, scale_y) = geometry.scale;
     let (sin, cos) = geometry.rotation.sin_cos();
@@ -436,6 +449,9 @@ fn blend_transformed(
     let y_to = ((centre_y + reach_y)
         .ceil()
         .min((band.top + band.rows) as f32)) as u32;
+    let [l,t,w,h] = viewport;
+    let (x_from,y_from,x_to,y_to) =
+        (x_from.max(l),y_from.max(t),x_to.min(l+w),y_to.min(t+h));
     if x_from >= x_to || y_from >= y_to {
         return;
     }
@@ -481,7 +497,7 @@ fn overlap(offset: i32, source: u32, destination: u32) -> Option<(u32, u32, u32)
 
 /// Blends a picture placed by whole pixels, texel for pixel: the aligned
 /// case, no resampling.
-fn blend_aligned(band: &mut Band<'_>, picture: &Frame, geometry: &Geometry, weigh: &Weighing<'_>) {
+fn blend_aligned(band: &mut Band<'_>, picture: &Frame, geometry: &Geometry, weigh: &Weighing<'_>, viewport: [u32;4]) {
     let (x, y) = geometry.corner();
     let Some((dst_x, src_x, columns)) = overlap(x, picture.width(), band.width) else {
         return;
@@ -491,6 +507,14 @@ fn blend_aligned(band: &mut Band<'_>, picture: &Frame, geometry: &Geometry, weig
     else {
         return;
     };
+    let [l,t,w,h] = viewport;
+    let x0=dst_x.max(l);
+    let x1=(dst_x+columns).min(l+w);
+    let y0=(band.top+dst_y).max(t);
+    let y1=(band.top+dst_y+rows).min(t+h);
+    if x0>=x1 || y0>=y1 { return; }
+    let (src_x,src_y)=(src_x+x0-dst_x,src_y+y0-band.top-dst_y);
+    let (dst_x,dst_y,columns,rows)=(x0,y0-band.top,x1-x0,y1-y0);
     let src_stride = picture.width() as usize * BYTES_PER_PIXEL;
     let dst_stride = band.width as usize * BYTES_PER_PIXEL;
     let span = columns as usize * BYTES_PER_PIXEL;
@@ -525,6 +549,52 @@ fn blend_aligned(band: &mut Band<'_>, picture: &Frame, geometry: &Geometry, weig
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fixed_viewport_clips_aligned_and_transformed_layers() {
+        use crate::Compositor;
+        use crate::plan::{FramePlan,PlannedLayer,detached_clip};
+        use concat_core::frame::Frame;
+        use std::sync::Arc;
+        let mut source=Frame::black(8,8);
+        source.fill([255,0,0,255]);
+        for scale in [1.0,2.0] {
+            let mut plan=FramePlan::empty(8,8);
+            plan.canvas=[0,0,0,255];
+            let mut layer=PlannedLayer::picture(detached_clip(),Arc::new(source.clone()));
+            layer.viewport=Some([0.25,0.25,0.75,0.75]);
+            layer.transform.scale=scale;
+            plan.layers.push(layer);
+            let frame=super::CpuCompositor.render(&plan);
+            for y in 0..8 { for x in 0..8 {
+                let at=(y*8+x)*4;
+                let expected=if (2..6).contains(&x)&&(2..6).contains(&y) {[255,0,0,255]} else {[0,0,0,255]};
+                assert_eq!(&frame.pixels()[at..at+4],&expected);
+            }}
+        }
+    }
+
+    #[test]
+    fn cropped_picture_rounding_and_border_follow_the_fitted_picture() {
+        use crate::Compositor;
+        use crate::plan::{FramePlan,PlannedLayer,detached_clip,Crop};
+        use concat_core::frame::Frame;
+        use std::sync::Arc;
+        let mut source=Frame::black(100,100);
+        source.fill([255,0,0,255]);
+        let mut plan=FramePlan::empty(100,100);
+        plan.canvas=[0,0,0,255];
+        let mut layer=PlannedLayer::picture(detached_clip(),Arc::new(source));
+        layer.crop=Crop::of([0.25,0.0,0.25,0.0]);
+        layer.picture_roundness=Some(1.0);
+        layer.picture_border=Some([0.0,1.0,0.0,1.0,0.1]);
+        plan.layers.push(layer);
+        let frame=super::CpuCompositor.render(&plan);
+        let pixel=|x:usize,y:usize| &frame.pixels()[(y*100+x)*4..(y*100+x)*4+4];
+        assert_eq!(pixel(25,0), &[0,0,0,255]);
+        assert_eq!(pixel(50,50), &[255,0,0,255]);
+        assert_eq!(pixel(27,50), &[0,255,0,255]);
+    }
+
     /// A frame with nothing on it is the canvas, and a picture that does
     /// not cover the frame sits on the canvas, not on black (#456).
     #[test]

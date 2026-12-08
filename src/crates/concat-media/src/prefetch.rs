@@ -308,7 +308,11 @@ impl Prefetcher {
         // between them and queued twice.
         let held: Vec<i64> = {
             let mut pinned = lock(&self.shared.pinned);
-            pinned.retain(|(time, _)| !cursor.passed(*time, frame_seconds));
+            if cursor.rate == 0.0 || before.is_some_and(|old| (old.time - cursor.time).abs() > CONTINUES) {
+                pinned.clear();
+            } else {
+                pinned.retain(|(time, _)| !cursor.passed(*time, frame_seconds));
+            }
             pinned.iter().map(|(time, _)| index(*time)).collect()
         };
         if !continues {
@@ -334,9 +338,11 @@ impl Prefetcher {
                         .iter()
                         .filter_map(|request| shared.pool.frame(request).ok())
                         .collect();
+                    let mut pinned = lock(&shared.pinned);
                     if current() {
-                        lock(&shared.pinned).push((moment.time, frames));
+                        pinned.push((moment.time, frames));
                     }
+                    drop(pinned);
                 }
                 if current() {
                     lock(&shared.queued).retain(|queued| *queued != at);

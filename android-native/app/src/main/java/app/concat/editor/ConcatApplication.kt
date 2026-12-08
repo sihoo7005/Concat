@@ -16,9 +16,15 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** One editor per process: the API, and the export that outlives any screen. */
 class ConcatApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        scope.launch(Dispatchers.IO) { oracleRelay.resumeSaved() }
+    }
+
     override fun attachBaseContext(base: Context) = super.attachBaseContext(AppLanguage.wrap(base))
 
     /** Work that belongs to the process, not to a screen: an export, a save on the way out. */
@@ -30,6 +36,8 @@ class ConcatApplication : Application() {
     val engineFailure: Throwable? get() = engine.exceptionOrNull()
 
     val api: ConcatApi by lazy { ConcatApi(engine.getOrThrow()) }
+    internal val mcp by lazy { MobileMcp(this) }
+    internal val oracleRelay by lazy { OracleRelayClient(this) }
     val exports: ExportManager by lazy { ExportManager(this, api, scope) }
     val models: ModelStore by lazy { ModelStore(this, api, scope) }
     /** The timeline's filmstrips and waveforms, cached in memory. */

@@ -61,3 +61,8 @@ desktop.ini
 
 # Audits are working notes for whoever runs them, not part of the source
 audit/
+
+# Local assistant/editor backups
+*.mcp-backup-*
+*.bak
+*.bak.*

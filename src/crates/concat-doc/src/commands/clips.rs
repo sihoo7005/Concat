@@ -41,7 +41,7 @@ impl Ed<'_> {
     }
 
     /// A clip of the whole of a file, not yet placed.
-    fn cut(&self, media: MediaId, lane: LaneId, start: Tick) -> Result<Item, CommandError> {
+    pub(crate) fn cut(&self, media: MediaId, lane: LaneId, start: Tick) -> Result<Item, CommandError> {
         let file = self.media(media)?;
         let mut item = Item::new(
             lane,
@@ -424,6 +424,52 @@ impl Ed<'_> {
         if let Some(tail) = first {
             self.out.created = Some(tail.any());
         }
+        Ok(())
+    }
+
+    /// Cut the text and its character styles along with the clip, atomically.
+    pub(crate) fn split_text_clip(&mut self, id: ItemId, at: Tick, character: u32) -> Result<(), CommandError> {
+        let item = self.item(id)?;
+        let Content::Title(title) = &item.content else {
+            return refuse("Select a text clip");
+        };
+        let Some((byte, _)) = title.content.char_indices().nth(character as usize) else {
+            return refuse("Choose a character boundary inside the text");
+        };
+        let (left, right) = title.content.split_at(byte);
+        if left.trim().is_empty() || right.trim().is_empty() {
+            return refuse("Both captions must contain text");
+        }
+        let mut head = title.clone();
+        let mut tail = title.clone();
+        head.content = left.to_owned();
+        tail.content = right.to_owned();
+        head.runs = title.runs.iter().filter_map(|r| {
+            let mut run = r.clone();
+            run.end = run.end.min(character);
+            (run.start < run.end).then_some(run)
+        }).collect();
+        tail.runs = title.runs.iter().filter_map(|r| {
+            let mut run = r.clone();
+            run.start = run.start.saturating_sub(character);
+            run.end = run.end.saturating_sub(character);
+            (run.start < run.end).then_some(run)
+        }).collect();
+        let motion = item.picture.motion.clone();
+        let Some(tail_id) = self.split_one(id, at, MIN_LEN.dur())? else {
+            return refuse("Move the playhead inside the caption");
+        };
+        self.update(id, |item| {
+            item.name = first_line(&head.content);
+            item.content = Content::Title(head);
+            item.picture.motion = motion.clone();
+        })?;
+        self.update(tail_id, |item| {
+            item.name = first_line(&tail.content);
+            item.content = Content::Title(tail);
+            item.picture.motion = motion;
+        })?;
+        self.out.created = Some(tail_id.any());
         Ok(())
     }
 

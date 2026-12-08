@@ -14,7 +14,7 @@ val hasEngineBindings = file("src/main/java/uniffi").isDirectory
 // Concat reads it. The version code continues the one the Slint app's
 // packager gave every release (1 << 24, then major, minor and patch a byte
 // each: 0.2.12 is 16777740), so this app installs over it as an update.
-val concatVersion: String = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
+val concatVersion: String = (findProperty("appVersion") as String?) ?: Regex("""(?m)^version\s*=\s*"([^"]+)"""")
     .find(rootProject.file("../src/Cargo.toml").readText())
     ?.groupValues?.get(1)
     ?: throw GradleException("no version in src/Cargo.toml")
@@ -90,6 +90,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     // UniFFI's Kotlin calls the engine through JNA.
     implementation("net.java.dev.jna:jna:5.15.0@aar")
+    implementation("com.github.luben:zstd-jni:1.5.7-11@aar")
 }
 
 // The app's words: the same locale files the desktop reads

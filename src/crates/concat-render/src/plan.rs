@@ -251,6 +251,10 @@ pub struct PlannedLayer {
     pub media: PathBuf,
     /// The timestamp *within that file* to pull.
     pub source_time: Rational,
+    /// Fixed screen-space clip, normalized edges (left, top, right, bottom).
+    pub viewport: Option<[f64; 4]>,
+    pub picture_roundness: Option<f64>,
+    pub picture_border: Option<[f64; 5]>,
     /// Source seconds consumed per timeline second. A decoder that pulls one
     /// frame per output frame must decode at `output_rate / speed` to stay in
     /// step with `source_time`.
@@ -314,6 +318,9 @@ impl PlannedLayer {
             track: 0,
             media: PathBuf::new(),
             source_time: Rational::ZERO,
+            viewport: None,
+            picture_roundness: None,
+            picture_border: None,
             speed: Rational::ONE,
             paced: true,
             source: Some(frame),
@@ -332,6 +339,15 @@ impl PlannedLayer {
         }
     }
 
+    /// Fixed screen-space clipping rectangle in output pixels. Both CPU
+    /// and GPU use exactly the same rounding; a zero-area rectangle is hidden.
+    pub fn viewport_pixels(&self, width: u32, height: u32) -> [u32; 4] {
+        let Some([l,t,r,b]) = self.viewport else { return [0,0,width,height]; };
+        let edge = |v: f64, size: u32| (v.clamp(0.0,1.0)*f64::from(size)).round() as u32;
+        let (l,t,r,b) = (edge(l,width),edge(t,height),edge(r,width),edge(b,height));
+        [l,t,r.saturating_sub(l),b.saturating_sub(t)]
+    }
+
     /// How hard the layer is drawn: its opacity, held to `0..=1`, and
     /// nothing at all for a number that is not one - a NaN from a bad
     /// key is an invisible layer, not a frame of garbage.
@@ -348,6 +364,15 @@ impl PlannedLayer {
     /// output pixel in its shorter side as the narrowest edge. The one
     /// place both compositors get it from, so the two cannot differ on it.
     pub fn shape_uniform(&self, geometry: &Geometry) -> MaskUniform {
+        if let Some(roundness) = self.picture_roundness.or(self.picture_border.map(|_| 0.0)) {
+            let (width, height, pixel) = Self::mask_scale(geometry);
+            let short = width.min(height).max(1.0);
+            return concat_core::mask::ShapeMask {
+                shape: concat_core::mask::MaskShape::Rectangle,
+                x: 0.0, y: 0.0, width: f64::from(width / short), height: f64::from(height / short),
+                rotation: 0.0, roundness, feather: 0.0, invert: false,
+            }.uniform(width, height, pixel);
+        }
         let Some(shape) = self.masks.analytic() else {
             return MaskUniform::NONE;
         };
@@ -355,12 +380,20 @@ impl PlannedLayer {
         shape.uniform(width, height, pixel)
     }
 
+    /// Linear RGB, opacity and width of the picture's inside border.
+    pub fn border_uniform(&self) -> ([f32; 4], f32) {
+        match self.picture_border {
+            Some([r,g,b,a,w]) => ([r.powf(2.4) as f32,g.powf(2.4) as f32,b.powf(2.4) as f32,a as f32],w as f32),
+            None => ([0.0;4],0.0),
+        }
+    }
+
     /// The masks packed for a mask pass, when they need one: anything that
     /// cuts and is more than one plain adding shape. None when the layer's
     /// own draw carries its mask (see [`PlannedLayer::shape_uniform`]) or
     /// it has none. Both compositors take it from here.
     pub fn stack_uniform(&self, geometry: &Geometry) -> Option<StackUniform> {
-        if !self.masks.cuts() || self.masks.analytic().is_some() {
+        if !self.masks.cuts() || (self.picture_roundness.is_none() && self.picture_border.is_none() && self.masks.analytic().is_some()) {
             return None;
         }
         let (width, height, pixel) = Self::mask_scale(geometry);
@@ -428,6 +461,8 @@ impl PlannedLayer {
             return false;
         };
         if !opaque
+            || self.viewport.is_some()
+            || self.picture_roundness.is_some()
             || self.weight() < 1.0
             || !self.effects.is_empty()
             || self.mask.is_some()
@@ -480,6 +515,8 @@ impl PlannedLayer {
             // The picture's shape mask is the picture's: the background
             // fills the frame behind it, and shows where the mask cuts.
             masks: MaskStack::default(),
+            picture_roundness: None,
+            picture_border: None,
             blend: Blend::Normal,
             ..self.clone()
         };
@@ -929,6 +966,9 @@ pub fn plan_frame(timeline: &Timeline, time: Rational) -> FramePlan {
             track,
             media: clip.media.path.clone(),
             source_time,
+            viewport: clip.masks.iter().find_map(|mask| mask.viewport),
+            picture_border: clip.masks.iter().find_map(|mask| mask.picture_border),
+            picture_roundness: clip.masks.iter().find(|mask| mask.picture_round).map(|mask| mask.at(clip.fraction_at(time)).shape.roundness),
             speed: clip.speed,
             paced: clip.is_paced(),
             source: None,

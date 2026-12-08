@@ -234,6 +234,15 @@ impl Titles {
         }
     }
 
+    /// Paint a draft with the same project font database as the monitor and export.
+    pub fn sample(&self, project: &Model, title: &Title, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let mut held = self.fonts.lock().unwrap_or_else(|e| e.into_inner());
+        let fonts = self.fonts_for(project, &mut held);
+        concat_text::render(fonts, &title_style(title), width, height)
+            .map(|rendered| rendered.png)
+            .map_err(|error| error.to_string())
+    }
+
     /// Every text and shape clip on the active timeline, as an image clip
     /// each, for a `width` × `height` frame. One that fails to paint is left
     /// out and said once on stderr; the rest of the edit still renders.

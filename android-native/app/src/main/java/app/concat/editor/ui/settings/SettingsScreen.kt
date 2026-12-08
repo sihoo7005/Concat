@@ -95,21 +95,37 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
     val version by model.version.collectAsStateWithLifecycle()
     var deleting by remember { mutableStateOf<ModelInfo?>(null) }
     LaunchedEffect(Unit) { model.load() }
-    BackHandler(onBack = onBack)
+    var section by remember { mutableStateOf("root") }
+    val back: ()->Unit = { if(section=="root") onBack() else section="root" }
+    BackHandler(onBack = back)
 
     Column(Modifier.fillMaxSize().background(Palette.background).safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
+            IconButton(onClick = back) {
                 Icon(ConcatIcons.ChevronLeft, contentDescription = stringResource(R.string.phoneCommon_back), tint = Palette.text)
             }
-            Text(stringResource(R.string.common_settings), color = Palette.text, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+            Text(if(section=="root") stringResource(R.string.common_settings) else section, color = Palette.text, fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
         }
         LazyColumn(
             Modifier.fillMaxSize().padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if(section=="root") {
+                item { SettingsLink("General","Language") { section="General" } }
+                item { SettingsLink("Preview","Playback quality, resolution and FPS") { section="Preview" } }
+                item { SettingsLink("Fonts","Imported font library") { section="Fonts" } }
+                item { SettingsLink("Speech models","Transcription and text-to-speech") { section="Speech models" } }
+                item { SettingsLink("MCP connection","Authenticated remote connection") { section="MCP connection" } }
+                item { SettingsLink("Update","Check and install releases") { section="Update" } }
+                item { SettingsLink("About","Version, engine and logs") { section="About" } }
+            }
+            if(section=="General") {
             item { Heading(stringResource(R.string.settings_language)) }
             item { LanguageRow() }
+            }
+            if(section=="Preview") item { PreviewSettings() }
+            if(section=="Fonts") item { FontLibrarySettings() }
+            if(section=="Speech models") {
             item { Heading(stringResource(R.string.phoneSettings_captionsModels)) }
             items(models.info.transcribers, key = { "t-${it.id}" }) { info ->
                 ModelRow(info, models.downloads[info.id]?.fraction, onDownload = { model.models.download(info) }, onDelete = { deleting = info })
@@ -119,6 +135,8 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
                 ModelRow(info, models.downloads[info.id]?.fraction, onDownload = { model.models.download(info) }, onDelete = { deleting = info })
             }
             if (!models.loaded) item { Text(stringResource(R.string.phoneCommon_loading), color = Palette.muted, fontSize = 12.sp) }
+            }
+            if(section=="About") {
             item { Heading(stringResource(R.string.settings_about)) }
             item {
                 Column(
@@ -140,6 +158,9 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
                 }
                 if (noLog) Text(stringResource(R.string.phoneSettings_noLog), color = Palette.muted, fontSize = 12.sp)
             }
+            }
+            if(section=="Update") item { DeltaUpdateRow() }
+            if(section=="MCP connection") item { McpSettingsRow() }
             item { Spacer(Modifier.height(24.dp)) }
         }
     }
@@ -164,6 +185,38 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
             text = { Text(message) },
         )
     }
+}
+
+@Composable
+private fun SettingsLink(title: String, description: String, open: ()->Unit) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Palette.surface).clickable(onClick=open).padding(14.dp),verticalAlignment=Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title,color=Palette.text,fontWeight=FontWeight.Medium)
+            Text(description,color=Palette.muted,fontSize=12.sp)
+        }
+        Icon(ConcatIcons.ChevronRight,contentDescription=null,tint=Palette.muted)
+    }
+}
+
+@Composable
+private fun PreviewSettings() {
+    val prefs=LocalContext.current.getSharedPreferences("concat_preview",Context.MODE_PRIVATE)
+    var policy by remember { mutableStateOf(prefs.getInt("proxy_policy",1).coerceIn(0,2)) }
+    var quality by remember { mutableStateOf(prefs.getInt("quality",720)) }
+    var fps by remember { mutableStateOf(prefs.getInt("fps",0)) }
+    Heading("Source quality")
+    listOf("Performance (proxy)","Balanced (proxy only during playback)","Quality (original)").forEachIndexed { i,label ->
+        LanguageChoice(label,policy==i) { policy=i; prefs.edit().putInt("proxy_policy",i).apply() }
+    }
+    Heading("Preview resolution")
+    listOf(-1 to "Auto",0 to "Screen",720 to "720 px",480 to "480 px").forEach { (value,label) ->
+        LanguageChoice(label,quality==value) { quality=value; prefs.edit().putInt("quality",value).apply() }
+    }
+    Heading("Preview frame rate")
+    listOf(0 to "Project",30 to "30 FPS",60 to "60 FPS").forEach { (value,label) ->
+        LanguageChoice(label,fps==value) { fps=value; prefs.edit().putInt("fps",value).apply() }
+    }
+    Text("Preview settings do not change exported video quality.",color=Palette.muted,fontSize=12.sp)
 }
 
 /** The app's language: the phone's own, or one of the 27 Concat speaks. */

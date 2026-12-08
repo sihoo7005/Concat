@@ -317,7 +317,7 @@ impl Clip {
     pub fn masks_at(&self, time: Rational) -> MaskStack {
         let x = self.fraction_at(time);
         MaskStack {
-            masks: self.masks.iter().map(|mask| mask.at(x)).collect(),
+            masks: self.masks.iter().filter(|mask| mask.viewport.is_none() && !mask.picture_round).map(|mask| mask.at(x)).collect(),
         }
     }
 
